@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:;">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>mise à jour</title>
+  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="update.css">
+</head>
+<body class="update">
+  <main class="center">
+    <span class="alm-logo" role="img" aria-label="alm"></span>
+    <h1 id="uTitle">mise à jour disponible</h1>
+    <p id="uText">une nouvelle version est disponible.</p>
+    <p id="uVer" class="tagline"></p>
+    <div id="uNotes" class="u-notes"></div>
+    <div id="uBar" class="dl-bar hidden"><div id="uFill" class="dl-fill"></div></div>
+    <p id="uMsg" class="u-msg"></p>
+    <div class="update-actions">
+      <button id="uInstall" class="btn hidden">redémarrer et installer</button>
+      <button id="uUpdate" class="btn">faire la mise à jour</button>
+      <button id="uLater" class="btn ghost">plus tard</button>
+    </div>
+  </main>
+  <script src="update.js"></script>
+</body>
+</html>

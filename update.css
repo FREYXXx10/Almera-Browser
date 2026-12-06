@@ -1,0 +1,7 @@
+/* page mise à jour — minimal, monochrome, sans style inline */
+.u-notes { max-width: 360px; max-height: 90px; overflow-y: auto; white-space: pre-wrap; text-align: left; color: var(--mut); font-size: 12px; font-weight: 600; line-height: 1.45; padding: 4px 10px; }
+.u-msg { color: var(--mut); font-size: 12px; font-weight: 700; min-height: 16px; margin: 0; }
+.update-actions { display: flex; gap: 8px; margin-top: 8px; }
+.update-actions .btn { width: auto; padding: 0 18px; }
+.update .dl-bar { width: 80%; margin-top: 6px; }
+.update #uVer { margin: 0; }

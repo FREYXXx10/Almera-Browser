@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https: http:;">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ALM Browser</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <svg class="sprite" width="0" height="0" aria-hidden="true">
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></symbol>
+    <symbol id="i-forward" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></symbol>
+    <symbol id="i-reload" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.4-5.7M20 4v5h-5"/></symbol>
+    <symbol id="i-home" viewBox="0 0 24 24"><path d="M4 11l8-7 8 7M6 10v10h12V10"/></symbol>
+    <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1 5.9L12 16.9l-5.2 2.8 1-5.9L3.5 9.7l5.9-.8z"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z"/></symbol>
+    <symbol id="i-list" viewBox="0 0 24 24"><path d="M5 6h14M5 12h14M5 18h14"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-theme" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17a8.5 8.5 0 0 0 0-17z" fill="currentColor"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></symbol>
+    <symbol id="i-private" viewBox="0 0 24 24"><path d="M3 12s3.5-6 9-6 9 6 9 6-3.5 6-9 6-9-6-9-6z"/><circle cx="12" cy="12" r="2.6"/><path d="M4 4l16 16"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></symbol>
+    <symbol id="i-up" viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></symbol>
+  </svg>
+
+  <header class="top">
+    <span class="alm-logo" role="img" aria-label="alm"></span>
+    <div class="tabs" id="tabs" role="tablist"></div>
+    <button class="ib" id="newTab" title="Nouvel onglet (Ctrl+T)"><svg class="i"><use href="#i-plus"/></svg></button>
+    <button class="ib" id="privateTab" title="Navigation privée (Ctrl+Maj+N)"><svg class="i"><use href="#i-private"/></svg></button>
+  </header>
+
+  <nav class="toolbar">
+    <button class="ib" id="back" title="Précédent"><svg class="i"><use href="#i-back"/></svg></button>
+    <button class="ib" id="forward" title="Suivant"><svg class="i"><use href="#i-forward"/></svg></button>
+    <button class="ib" id="reload" title="Actualiser (Ctrl+R)"><svg class="i"><use href="#i-reload"/></svg></button>
+    <button class="ib" id="home" title="Accueil"><svg class="i"><use href="#i-home"/></svg></button>
+    <form id="addressForm">
+      <svg class="i small" id="lockIcon"><use href="#i-lock"/></svg>
+      <svg class="i small" id="searchIcon"><use href="#i-search"/></svg>
+      <input id="address" autocomplete="off" spellcheck="false" placeholder="rechercher ou saisir une adresse">
+      <button type="button" class="ib sm" id="bookmark" title="Ajouter aux favoris"><svg class="i"><use href="#i-star"/></svg></button>
+      <div class="engine-switch" id="providerToggle" role="radiogroup" aria-label="moteur de recherche" title="moteur de recherche">
+        <button type="button" class="engine-opt" data-provider="google" role="radio" aria-checked="true">Google</button>
+        <button type="button" class="engine-opt" data-provider="own" role="radio" aria-checked="false">Mon moteur</button>
+      </div>
+    </form>
+    <button class="ib" id="shieldBtn" title="Protection"><svg class="i"><use href="#i-shield"/></svg><span class="badge hidden" id="badge">0</span></button>
+    <button class="ib" id="downloadsBtn" title="Téléchargements (Ctrl+J)"><svg class="i"><use href="#i-download"/></svg><span class="badge hidden" id="dlBadge">0</span></button>
+    <button class="ib" id="bookmarksBtn" title="Favoris"><svg class="i"><use href="#i-list"/></svg></button>
+    <button class="ib" id="historyBtn" title="Historique"><svg class="i"><use href="#i-clock"/></svg></button>
+    <button class="ib" id="settingsBtn" title="Réglages"><svg class="i"><use href="#i-sliders"/></svg></button>
+    <button class="ib" id="themeBtn" title="Changer de thème"><svg class="i"><use href="#i-theme"/></svg></button>
+  </nav>
+  <div id="loadbar"></div>
+
+  <main id="stage">
+    <section id="errorPage" class="overlay center hidden" role="alert">
+      <h1 id="errTitle"></h1>
+      <p id="errText"></p>
+      <code id="errUrl"></code>
+      <button id="errRetry" class="btn wide">réessayer</button>
+    </section>
+    <section id="homePage" class="home">
+      <span class="alm-logo hero" role="img" aria-label="alm"></span>
+      <p class="tagline">le web, à ta façon.</p>
+      <form id="homeSearch" class="search-box">
+        <svg class="i"><use href="#i-search"/></svg>
+        <input id="homeInput" autocomplete="off" placeholder="que souhaites-tu rechercher ?">
+        <button>go</button>
+      </form>
+      <div class="chips" id="chips"></div>
+      <section id="continue" class="continue hidden" aria-labelledby="contTitle">
+        <div class="cont-head"><strong id="contTitle">continuer avec ces onglets</strong><button class="ib sm" id="contHide" title="Masquer cette carte"><svg class="i"><use href="#i-x"/></svg></button></div>
+        <div id="contList"></div>
+        <button class="text-btn cont-more" id="contMore">voir plus</button>
+      </section>
+      <div class="stats" id="homeStats"></div>
+    </section>
+  </main>
+
+  <div id="findBar" class="floating hidden" role="search">
+    <input id="findInput" placeholder="rechercher dans la page" aria-label="rechercher dans la page" autocomplete="off" spellcheck="false">
+    <span id="findCount" aria-live="polite"></span>
+    <button class="ib sm" id="findPrev" title="Précédent (Maj+Entrée)"><svg class="i"><use href="#i-up"/></svg></button>
+    <button class="ib sm" id="findNext" title="Suivant (Entrée)"><svg class="i"><use href="#i-down"/></svg></button>
+    <button class="ib sm" id="findClose" title="Fermer (Échap)"><svg class="i"><use href="#i-x"/></svg></button>
+  </div>
+
+  <div id="permBar" class="floating perm hidden" role="alertdialog" aria-live="assertive">
+    <span id="permText"></span>
+    <button id="permAllow" class="pill">autoriser</button>
+    <button id="permDeny" class="pill ghost">bloquer</button>
+  </div>
+
+  <aside id="panel" class="panel hidden" role="dialog" aria-labelledby="panelTitle">
+    <div class="panel-head">
+      <strong id="panelTitle"></strong>
+      <span>
+        <button id="panelClear" class="text-btn">effacer</button>
+        <button id="panelClose" class="text-btn" title="Fermer (Échap)">fermer</button>
+      </span>
+    </div>
+    <input id="panelSearch" class="panel-search hidden" placeholder="rechercher" aria-label="rechercher" autocomplete="off" spellcheck="false">
+    <div id="panelList" class="panel-list"></div>
+  </aside>
+
+  <div id="suggest" class="suggest hidden"></div>
+  <div id="status" class="status hidden"></div>
+  <script src="renderer.js"></script>
+</body>
+</html>

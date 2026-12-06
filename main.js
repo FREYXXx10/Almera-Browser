@@ -1,0 +1,934 @@
+try { require("node:module").enableCompileCache(); } catch {} // démarrage plus rapide (cache V8)
+const { app, BrowserWindow, session, Menu, ipcMain, clipboard, shell, nativeTheme, screen } = require("electron");
+const { autoUpdater } = require("electron-updater");
+const path = require("node:path");
+const fs = require("node:fs");
+const { BLOCKED_DOMAINS } = require("./blocklist");
+const { AdBlockEngine, BUILTIN_COSMETIC } = require("./adblock-engine");
+const { Accounts } = require("./accounts");
+const { YOUTUBE_AD_CSS, YOUTUBE_MAIN_WORLD_JS, isYoutubeHost, isYoutubeAdRequest, NEVER_BLOCK } = require("./youtube-rules");
+
+/* ---- Mode debug adblock : journalise les requêtes pendant les pubs ----
+   Activer : ALM_ADBLOCK_DEBUG=1 (variable d'environnement) ou réglage debug. */
+const ADBLOCK_DEBUG = /^(1|true|yes|on)$/i.test(process.env.ALM_ADBLOCK_DEBUG || "");
+let adblockDebug = ADBLOCK_DEBUG;
+function adlog(...args) { if (adblockDebug) { try { console.log("[adblock]", ...args); } catch {} } }
+
+/* ---- Diagnostic par couche (désactiver une couche à la fois) ----
+   couche réseau/listes : ALM_ADBLOCK_LAYER_NETWORK=0 ; (script YouTube + interval : window.__almYtDisable… côté page) */
+const LAYER_NETWORK = !/^(0|false|no|off)$/i.test(process.env.ALM_ADBLOCK_LAYER_NETWORK || "");
+
+// Rapidité : cache de compilation V8 (démarrage, ligne 1) + accélération GPU par défaut d'Electron.
+// On ne force aucun flag GPU (ne pas casser les machines sans GPU) ; on coupe le travail de fond inutile.
+try {
+  // accélération matérielle ACTIVE (ne pas app.disableHardwareAcceleration, pas de --disable-gpu, pas de --disable-http-cache).
+  app.commandLine.appendSwitch("enable-gpu-rasterization");
+  app.commandLine.appendSwitch("ignore-gpu-blocklist");
+  // cache HTTP + connexions conservés ; pas de disable-http-cache ; pas de clearCache au démarrage.
+  // on coupe uniquement le travail de fond inutile, sans couper la connexion des pages.
+  app.commandLine.appendSwitch("disable-component-update");
+  app.commandLine.appendSwitch("disable-domain-reliability");
+} catch {}
+
+const PART_NORMAL = "persist:main"; // session persistante : cookies, cache HTTP, connexions conservés
+const PART_PRIVATE = "alm-private";
+
+let win = null;
+let uiReady = false;
+let adblockOn = true;
+const pendingUrls = [];
+
+app.setAppUserModelId("com.alm.browser");
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) app.quit(); // une seule instance : deux fenêtres sur le même profil le corrompent
+
+// validation expéditeur : processus UI + frame interne (index.html), pas une page web
+const fromUI = (e) => {
+  if (!win || win.isDestroyed() || e.sender !== win.webContents) return false;
+  try {
+    const f = e.senderFrame;
+    if (!f) return true; // pas de frame exposée : on reste strict sur e.sender
+    const u = (f.url || "").toLowerCase();
+    if (u.startsWith("javascript:") || u.startsWith("data:") || u.startsWith("file:///")) {
+      // fichier interne app uniquement
+      return /(^|\/)index\.html(\?|#|$)/.test(u) || u.endsWith("index.html");
+    }
+    return u === "" || u.startsWith("file://");
+  } catch { return false; }
+};
+const send = (channel, payload) => {
+  if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
+};
+
+/* ---------- Petits fichiers d'état (userData) ---------- */
+const dataFile = (name) => path.join(app.getPath("userData"), name);
+function readJson(name, fallback) {
+  try { return JSON.parse(fs.readFileSync(dataFile(name), "utf8")); } catch { return fallback; }
+}
+const pendingWrites = new Map(); // nom -> { value, timer }
+function writeJson(name, value) { // écriture différée et asynchrone : jamais bloquante
+  const old = pendingWrites.get(name);
+  if (old) clearTimeout(old.timer);
+  const timer = setTimeout(() => {
+    pendingWrites.delete(name);
+    fs.writeFile(dataFile(name), JSON.stringify(value), () => {});
+  }, 400);
+  pendingWrites.set(name, { value, timer });
+}
+function flushWrites() { // à la fermeture : on écrit tout de suite ce qui était en attente
+  for (const [name, { value, timer }] of pendingWrites) {
+    clearTimeout(timer);
+    try { fs.writeFileSync(dataFile(name), JSON.stringify(value)); } catch {}
+  }
+  pendingWrites.clear();
+}
+
+/* ---------- Réseau local / HTTPS ---------- */
+function isLocalHost(h) {
+  if (!h.includes(".") || h.startsWith("[")) return true; // intranet, IPv6
+  if (h.endsWith(".local") || h.endsWith(".localhost") || h.endsWith(".lan") || h.endsWith(".home.arpa")) return true;
+  const m = h.match(/^(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/);
+  if (!m) return false;
+  const a = +m[1], b = +m[2];
+  return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
+}
+
+const httpsFallback = new Set();   // hôtes dont la version HTTPS échoue : on les laisse en HTTP
+const recentUpgrades = new Map();  // hôte -> instant de la dernière redirection forcée
+// Paramètres de pistage retirés des adresses de page (utm_*, fbclid, gclid…).
+const TRACKING_PARAM = /^(utm_[a-z0-9_]+|fbclid|gclid|dclid|gbraid|wbraid|msclkid|yclid|twclid|igshid|mc_eid|_hsenc|_hsmi|mkt_tok|vero_id)$/i;
+
+function stripTracking(url) {
+  if (url.search.length < 2) return false;
+  const parts = url.search.slice(1).split("&");
+  const kept = parts.filter((p) => !TRACKING_PARAM.test(p.split("=")[0]));
+  if (kept.length === parts.length) return false;
+  url.search = kept.length ? "?" + kept.join("&") : "";
+  return true;
+}
+
+/* ---------- Adblock ---------- */
+const counts = new Map(); // webContentsId -> nombre de requêtes bloquées sur la page
+const hostCache = new Map();
+let total = 0;
+let dirty = false;
+let adsTotal = 0;      // publicités réellement bloquées
+let trackersTotal = 0; // traqueurs réellement bloqués
+
+// Véritable moteur de filtrage (EasyList/EasyPrivacy + perso + domaines). Réutilise blocklist.js.
+const adblockEngine = new AdBlockEngine();
+adblockEngine.loadDomains(BLOCKED_DOMAINS, "alm-blocklist"); // ne rien perdre de l'existant
+
+// Listes reconnues + uBlock + Quick fixes + Peter Lowe + anti-popups/annoyances + perso. Cache disque + auto 24h + repli cache.
+const FILTER_LISTS = [
+  { name: "EasyList", url: "https://easylist.to/easylist/easylist.txt" },
+  { name: "EasyPrivacy", url: "https://easylist.to/easylist/easyprivacy.txt" },
+  { name: "uBlock filters", url: "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt" },
+  { name: "uBlock filters – Quick fixes", url: "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/quick-fixes.txt" },
+  { name: "uBlock filters – Badware risks", url: "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/badware.txt" },
+  { name: "uBlock filters – Privacy", url: "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/privacy.txt" },
+  { name: "uBlock filters – Annoyances", url: "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/annoyances-others.txt" },
+  { name: "Fanboy anti-popups", url: "https://raw.githubusercontent.com/easylist/easylist/master/fanboy-addon/fanboy_annoyance.txt" },
+  { name: "Peter Lowe's ad and tracking server list", url: "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=hosts&showintro=0&mimetype=plaintext" }
+];
+let filterLists = FILTER_LISTS.map((l) => ({ ...l, enabled: true }));
+
+function hostBlocked(host) {
+  let r = hostCache.get(host);
+  if (r !== undefined) return r;
+  r = false;
+  for (let h = host; h.includes("."); h = h.slice(h.indexOf(".") + 1)) {
+    if (BLOCKED_DOMAINS.has(h)) { r = true; break; }
+  }
+  if (hostCache.size > 20000) hostCache.clear();
+  hostCache.set(host, r);
+  return r;
+}
+
+function countBlocked(id, kind, info) {
+  if (id != null) counts.set(id, (counts.get(id) || 0) + 1);
+  total++;
+  if (kind === "tracker") trackersTotal++; else adsTotal++;
+  dirty = true;
+  scheduleFlush();
+  adlog("BLOCKED", kind, info || "");
+}
+
+function setupProtection(ses) {
+  ses.webRequest.onBeforeRequest({ urls: ["http://*/*", "https://*/*", "ws://*/*", "wss://*/*"] }, (details, callback) => {
+    if (!adblockOn || !adblockEngine.enabled) return callback({});
+    let url;
+    try { url = new URL(details.url); } catch { return callback({}); }
+
+    // liste blanche prioritaire : ne jamais filtrer ni modifier (connexion Google, statiques, paiement, auth).
+    if (isProtectedUrl(url.toString())) return callback({});
+
+    if (details.resourceType === "mainFrame") {
+      let changed = false;
+      if (details.method === "GET" && stripTracking(url)) changed = true;
+      // Passage automatique en HTTPS (sauf réseau local ou site qui ne le supporte pas).
+      if (url.protocol === "http:" && !isLocalHost(url.hostname) && !httpsFallback.has(url.hostname)) {
+        url.protocol = "https:";
+        recentUpgrades.set(url.hostname, Date.now());
+        changed = true;
+      }
+      // (on ne bloque pas la navigation principale : règle absolue anti-casse ; les redirections pub sont traitées par popup + sous-ressources)
+      return callback(changed ? { redirectURL: url.toString() } : {});
+    }
+
+    // Site désactivé ? on laisse tout passer.
+    const pageHost = (details.frameUrl ? hostOfSafe(details.frameUrl) : "") || hostOfSafe(details.referrer || "") || hostOfSafe(details.initiator || "");
+    if (pageHost && adblockEngine.isSiteDisabled(pageHost)) return callback({});
+
+    // Pings d'audit des liens (<a ping>) et beacons : uniquement du pistage.
+    if (details.resourceType === "ping") {
+      countBlocked(details.webContentsId, "tracker");
+      return callback({ cancel: true });
+    }
+
+    // Véritable moteur de filtrage au niveau REQUÊTES RÉSEAU.
+    const sourceUrl = details.frameUrl || details.referrer || details.initiator || "";
+    const urlStr = url.toString();
+
+    // Règle absolue YouTube : ne JAMAIS bloquer la vidéo normale / videoplayback / sous-titres / ressources légitimes.
+    if (NEVER_BLOCK.some((re) => re.test(urlStr))) {
+      adlog("allow", details.resourceType, urlStr);
+      return callback({});
+    }
+
+    // Filtres réseau pub YouTube spécifiques (pagead, api/stats/ads, ptracking, get_midroll_, doubleclick, googleads, pubads, imasdk…).
+    if (LAYER_NETWORK && isYoutubeAdRequest(urlStr, url.hostname)) {
+      countBlocked(details.webContentsId, "ad", details.resourceType + " " + urlStr);
+      return callback({ cancel: true });
+    }
+
+    const verdict = LAYER_NETWORK ? adblockEngine.isBlocked(urlStr, {
+      type: details.resourceType, resourceType: details.resourceType,
+      sourceUrl, pageUrl: sourceUrl, referrer: details.referrer
+    }) : { blocked: false };
+    if (verdict.blocked) {
+      countBlocked(details.webContentsId, verdict.kind === "tracker" ? "tracker" : "ad", details.resourceType + " " + urlStr);
+      return callback({ cancel: true });
+    }
+    adlog("allow", details.resourceType, urlStr); // mode debug : ce qui passe à travers
+
+    // Conservation du blocage de domaines historique (sécurité + liste ALM) — sans casser les exceptions @@.
+    if (LAYER_NETWORK && !NEVER_BLOCK.some((re) => re.test(urlStr)) && hostBlocked(url.hostname)) {
+      countBlocked(details.webContentsId, /hotjar|analytic|track|pixel|beacon|metric|stat/i.test(url.hostname) ? "tracker" : "ad", details.resourceType + " " + urlStr);
+      return callback({ cancel: true });
+    }
+
+    callback({});
+  });
+}
+
+function hostOfSafe(u) { try { return new URL(u).hostname.toLowerCase(); } catch { return ""; } }
+
+/* LISTE BLANCHE PRIORITAIRE : jamais filtrer NI modifier ces domaines (connexion Google, statiques, paiement, auth).
+   Prioritaire sur toutes les listes de filtres + script YouTube. */
+const PROTECTED_HOSTS = ["accounts.google.com", "gstatic.com", "googleapis.com", "googleusercontent.com",
+  "pay.google.com", "payments.google.com", "accounts.youtube.com", "myaccount.google.com", "signin.google.com",
+  // paiement / connexion courants
+  "stripe.com", "checkout.stripe.com", "paypal.com", "checkout.shopify.com", "shopify.com", "braintreepayments.com",
+  "adyen.com", "klarna.com", "appleid.apple.com", "login.microsoftonline.com", "login.live.com", "auth0.com"];
+const PROTECTED_PATH = [/(^|\.)google\.[a-z.]+\/signin/i, /(^|\.)google\.[a-z.]+\/accounts\//i];
+function isProtectedUrl(url) {
+  let u; try { u = new URL(url); } catch { return false; }
+  const h = u.hostname.toLowerCase();
+  if (PROTECTED_HOSTS.some((d) => h === d || h.endsWith("." + d))) return true; // inclut *.gstatic.com, *.googleapis.com, *.google.com
+  if (PROTECTED_PATH.some((re) => re.test(u.hostname + u.pathname))) return true; // *.google.com/signin, /accounts/
+  return false;
+}
+
+// Redirections publicitaires : bloquer vers des domaines pub (will-redirect / will-navigate).
+function blockAdRedirectFactory(contents) {
+  return (e, url) => {
+    if (!adblockOn || !adblockEngine.enabled || !LAYER_NETWORK) return;
+    if (isProtectedUrl(url)) return; // jamais de redirection bloquée sur connexion/paiement
+    const host = hostOfSafe(url);
+    const pageHost = hostOfSafe(contents.getURL());
+    if (pageHost && adblockEngine.isSiteDisabled(pageHost)) return;
+    if (NEVER_BLOCK.some((re) => re.test(String(url)))) return; // jamais la vidéo
+    if (hostBlocked(host) || isYoutubeAdRequest(url, host)) {
+      try { e.preventDefault(); } catch {}
+      countBlocked(contents.id, "ad", "redirect " + url);
+    }
+  };
+}
+
+// Intégration @ghostery/adblocker-electron prête (non activée : conflit onBeforeRequest, non vérifiable ici).
+// const { setupGhostery } = require("./adblock-ghostery"); // re-wiring séparé requis.
+
+// Compatibilité YouTube : CSS + scriptlets/nettoyage lecteur en MONDE PRINCIPAL (défensif, idempotent).
+function injectYouTube(contents) {
+  if (!adblockOn || !adblockEngine.enabled || contents.isDestroyed()) return;
+  let host = ""; try { host = new URL(contents.getURL()).hostname.toLowerCase(); } catch {}
+  if (!isYoutubeHost(host)) return; // script YouTube UNIQUEMENT sur youtube.com
+  if (adblockEngine.isSiteDisabled(host)) return;
+  contents.insertCSS(YOUTUBE_AD_CSS).catch(() => {});
+  // diagnostic couche par couche : ALM_ADBLOCK_YT_SCRIPT=0 (a) / ALM_ADBLOCK_YT_INTERVAL=0 (c)
+  const disableScript = /^(0|false|no|off)$/i.test(process.env.ALM_ADBLOCK_YT_SCRIPT || "");
+  const disableInterval = /^(0|false|no|off)$/i.test(process.env.ALM_ADBLOCK_YT_INTERVAL || "");
+  const flags = JSON.stringify({ script: disableScript, interval: disableInterval });
+  // executeJavaScript injecte dans le monde principal de la page.
+  contents.executeJavaScript("window.__almYtDisable=Object.assign(window.__almYtDisable||{}," + flags + ");").catch(() => {})
+    .then(() => contents.executeJavaScript(YOUTUBE_MAIN_WORLD_JS)).catch(() => {});
+}
+
+/* ---------- Permissions (caméra, micro, position, notifications…) ---------- */
+const AUTO_ALLOW = new Set(["fullscreen", "clipboard-sanitized-write", "pointerLock"]);
+const PERM_LABELS = {
+  geolocation: "connaître ta position",
+  notifications: "t’envoyer des notifications",
+  "clipboard-read": "lire ton presse-papiers"
+};
+const permStore = { normal: readJson("permissions.json", {}), private: {} };
+const pendingPerms = new Map();
+let permSeq = 0;
+
+const isPrivateSession = (ses) => ses === session.fromPartition(PART_PRIVATE);
+const permKey = (origin, permission) => origin + "|" + permission;
+
+function permissionLabel(permission, details) {
+  if (permission !== "media") return PERM_LABELS[permission] || null;
+  const t = (details && details.mediaTypes) || [];
+  const cam = t.includes("video"), mic = t.includes("audio");
+  return cam && mic ? "utiliser ta caméra et ton micro" : cam ? "utiliser ta caméra" : mic ? "utiliser ton micro" : "accéder à tes périphériques média";
+}
+
+function setupPermissions(ses) {
+  const bucket = () => (isPrivateSession(ses) ? permStore.private : permStore.normal);
+  ses.setPermissionCheckHandler((_wc, permission, requestingOrigin) => {
+    if (AUTO_ALLOW.has(permission)) return true;
+    return bucket()[permKey(requestingOrigin, permission)] === true;
+  });
+  ses.setPermissionRequestHandler((_wc, permission, callback, details) => {
+    if (AUTO_ALLOW.has(permission)) return callback(true);
+    const label = permissionLabel(permission, details);
+    let origin = "";
+    try { origin = new URL(details.requestingUrl).origin; } catch {}
+    if (!label || !origin || origin === "null") return callback(false);
+    const known = bucket()[permKey(origin, permission)];
+    if (known !== undefined) return callback(known);
+    const id = ++permSeq;
+    const timer = setTimeout(() => answer(id, false, true), 90000);
+    pendingPerms.set(id, { callback, timer, origin, permission, priv: isPrivateSession(ses) });
+    send("alm:permission", { id, host: origin.replace(/^https?:\/\//, ""), label });
+  });
+}
+
+function answer(id, allow, expired = false) {
+  const p = pendingPerms.get(id);
+  if (!p) return;
+  pendingPerms.delete(id);
+  clearTimeout(p.timer);
+  try { p.callback(allow); } catch {}
+  if (expired) return; // pas de réponse : refusé cette fois, sans mémoriser
+  const bucket = p.priv ? permStore.private : permStore.normal;
+  bucket[permKey(p.origin, p.permission)] = allow;
+  if (!p.priv) writeJson("permissions.json", permStore.normal);
+}
+
+ipcMain.on("alm:permission-answer", (e, id, allow) => { if (fromUI(e)) answer(id, !!allow); });
+ipcMain.on("alm:permission-reset", (e) => {
+  if (!fromUI(e)) return;
+  permStore.normal = {};
+  permStore.private = {};
+  writeJson("permissions.json", {});
+});
+
+/* ---------- Téléchargements ---------- */
+const downloads = new Map();   // id -> entrée affichable
+const activeItems = new Map(); // id -> DownloadItem en cours
+let dlSeq = 0;
+let dlDirty = false;
+
+function uniquePath(dir, name) {
+  const ext = path.extname(name);
+  const base = path.basename(name, ext);
+  let p = path.join(dir, name);
+  for (let i = 1; fs.existsSync(p); i++) p = path.join(dir, `${base} (${i})${ext}`);
+  return p;
+}
+
+function trackDownload(item, isPrivate) {
+  const id = `${Date.now()}-${++dlSeq}`;
+  const filePath = uniquePath(app.getPath("downloads"), item.getFilename());
+  item.setSavePath(filePath); // enregistrement direct, sans boîte de dialogue
+  const entry = { id, name: path.basename(filePath), path: filePath, received: 0, total: item.getTotalBytes(), state: "progressing", private: isPrivate, time: Date.now() };
+  downloads.set(id, entry);
+  activeItems.set(id, item);
+  dlDirty = true;
+  scheduleFlush();
+  item.on("updated", (_e, state) => {
+    entry.received = item.getReceivedBytes();
+    entry.total = item.getTotalBytes();
+    entry.state = state === "interrupted" ? "interrupted" : item.isPaused() ? "paused" : "progressing";
+    dlDirty = true;
+    scheduleFlush();
+  });
+  item.once("done", (_e, state) => {
+    entry.received = item.getReceivedBytes();
+    entry.state = state; // completed | cancelled | interrupted
+    activeItems.delete(id);
+    dlDirty = true;
+    scheduleFlush();
+    if (state === "completed" && win && !win.isDestroyed() && !win.isFocused()) win.flashFrame(true);
+    send("alm:status", state === "completed" ? "téléchargé : " + entry.name : "téléchargement " + (state === "cancelled" ? "annulé" : "interrompu") + " : " + entry.name);
+  });
+}
+
+function safeDownloadPath(p) {
+  if (typeof p !== "string") return null;
+  const resolved = path.resolve(p);
+  return resolved.startsWith(app.getPath("downloads") + path.sep) && fs.existsSync(resolved) ? resolved : null;
+}
+
+ipcMain.on("alm:download-action", (e, id, filePath, action) => {
+  if (!fromUI(e)) return;
+  const item = activeItems.get(id);
+  const entry = downloads.get(id);
+  if (action === "pause" && item) { item.pause(); if (entry) entry.state = "paused"; dlDirty = true; scheduleFlush(); }
+  else if (action === "resume" && item && item.canResume()) { item.resume(); if (entry) entry.state = "progressing"; dlDirty = true; scheduleFlush(); }
+  else if (action === "cancel" && item) item.cancel();
+  else if (action === "open") { const p = safeDownloadPath(filePath); if (p) shell.openPath(p); }
+  else if (action === "show") { const p = safeDownloadPath(filePath); if (p) shell.showItemInFolder(p); }
+});
+
+ipcMain.on("alm:clear-data", (e) => {
+  if (!fromUI(e)) return;
+  const s = session.fromPartition(PART_NORMAL);
+  s.clearStorageData().catch(() => {});
+  s.clearCache().catch(() => {});
+});
+
+ipcMain.on("alm:clear-private", (e) => {
+  if (!fromUI(e)) return;
+  const s = session.fromPartition(PART_PRIVATE);
+  s.clearStorageData().catch(() => {});
+  s.clearCache().catch(() => {});
+  permStore.private = {};
+});
+
+// Envoi groupé (au plus toutes les 300 ms, et seulement quand il y a du nouveau) :
+// aucun réveil du processus quand le navigateur est au repos.
+let flushTimer = null;
+function scheduleFlush() {
+  if (flushTimer) return;
+  flushTimer = setTimeout(() => {
+    flushTimer = null;
+    if (dirty) { dirty = false; send("alm:blocked", { counts: Object.fromEntries(counts), total, adsTotal, trackersTotal }); }
+    if (dlDirty) {
+      dlDirty = false;
+      const snap = [...downloads.values()];
+      send("alm:downloads", snap);
+      snap.forEach((d) => { if (d.state !== "progressing" && d.state !== "paused") downloads.delete(d.id); });
+    }
+  }, 500); // compteurs par lots (500 ms), pas à chaque requête
+}
+
+/* ---------- Fenêtre ---------- */
+const state = readJson("window-state.json", {});
+const saveState = () => writeJson("window-state.json", state);
+
+function startBounds() {
+  const w = Math.max(900, state.width || 1440), h = Math.max(600, state.height || 900);
+  const b = { width: w, height: h };
+  if (Number.isFinite(state.x) && Number.isFinite(state.y)) {
+    const wa = screen.getDisplayMatching({ x: state.x, y: state.y, width: w, height: h }).workArea;
+    const visible = state.x < wa.x + wa.width - 80 && state.x + w > wa.x + 80 && state.y >= wa.y - 10 && state.y < wa.y + wa.height - 80;
+    if (visible) { b.x = state.x; b.y = state.y; }
+  }
+  return b;
+}
+
+function createWindow() {
+  const light = typeof state.light === "boolean" ? state.light : !nativeTheme.shouldUseDarkColors;
+  win = new BrowserWindow({
+    ...startBounds(),
+    minWidth: 900,
+    minHeight: 600,
+    show: false,
+    backgroundColor: light ? "#ffffff" : "#000000",
+    title: "ALM Browser",
+    icon: path.join(__dirname, "build", "icon.png"),
+    titleBarStyle: "hidden",
+    titleBarOverlay: { color: light ? "#ffffff" : "#000000", symbolColor: light ? "#000000" : "#ffffff", height: 44 },
+    webPreferences: {
+      preload: path.join(__dirname, "preload.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      spellcheck: false,
+      webviewTag: true
+    }
+  });
+  win.setMenuBarVisibility(false);
+  win.loadFile(path.join(__dirname, "index.html")); // chemin correct packagé (app.asar)
+  win.once("ready-to-show", () => { if (state.maximized) win.maximize(); win.show(); });
+  // mesure temporaire : première page
+  console.time("alm:first-page");
+  win.webContents.once("did-stop-loading", () => console.timeEnd("alm:first-page"));
+
+  // L'interface elle-même ne navigue jamais ailleurs et n'ouvre aucune fenêtre.
+  win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  win.webContents.on("will-navigate", (e) => e.preventDefault());
+  win.webContents.on("before-input-event", handleInput);
+
+  const remember = () => {
+    if (win.isDestroyed() || win.isMinimized() || win.isFullScreen()) return;
+    state.maximized = win.isMaximized();
+    if (!state.maximized) Object.assign(state, win.getBounds());
+    saveState();
+  };
+  win.on("resize", remember);
+  win.on("move", remember);
+  win.on("close", remember);
+  win.on("enter-full-screen", () => send("alm:fullscreen-state", true));
+  win.on("leave-full-screen", () => send("alm:fullscreen-state", false));
+  // Boutons précédent / suivant de la souris (Windows).
+  win.on("app-command", (_e, cmd) => {
+    if (cmd === "browser-backward") send("alm:shortcut", "back");
+    else if (cmd === "browser-forward") send("alm:shortcut", "forward");
+  });
+  win.on("closed", () => { win = null; uiReady = false; });
+}
+
+/* ---------- Raccourcis : une seule table, pour l'interface ET les pages ---------- */
+function shortcutFor(input) {
+  if (input.type !== "keyDown") return null;
+  const ctrl = input.control || input.meta;
+  const k = input.key.toLowerCase();
+  if (k === "f5") return input.control ? "reload-hard" : "reload";
+  if (k === "f11") return "fullscreen";
+  if (k === "f12") return "devtools";
+  if (input.alt && !ctrl) {
+    if (k === "arrowleft") return "back";
+    if (k === "arrowright") return "forward";
+    return null;
+  }
+  if (!ctrl) return null;
+  // Chiffres via la touche physique : sur AZERTY, « 1 » ou « 0 » exigent Maj.
+  const digit = /^(?:Digit|Numpad)(\d)$/.exec(input.code || "");
+  if (digit && !input.shift && !input.alt) {
+    if (digit[1] === "0") return "zoom-reset";
+    return digit[1] === "9" ? "tab:last" : "tab:" + digit[1];
+  }
+  if (k === "n" && input.shift) return "private-tab";
+  if (k === "i" && input.shift) return "devtools";
+  if (k === "r" && input.shift) return "reload-hard";
+  if (k === "t") return input.shift ? "reopen-tab" : "new-tab";
+  if (k === "k" || k === "l") return "focus-address";
+  if (k === "j") return "downloads";
+  if (k === "h") return "history";
+  if (k === "d") return "bookmark";
+  if (k === "f") return "find";
+  if (k === "p") return "print";
+  if (k === "w") return "close-tab";
+  if (k === "r") return "reload";
+  if (k === "tab") return input.shift ? "prev-tab" : "next-tab";
+  if (k === "pagedown") return "next-tab";
+  if (k === "pageup") return "prev-tab";
+  if (k === "+" || k === "=" || input.code === "NumpadAdd") return "zoom-in";
+  if (k === "-" || input.code === "NumpadSubtract") return "zoom-out";
+  return null;
+}
+
+function handleInput(event, input) {
+  const name = shortcutFor(input);
+  if (name) { event.preventDefault(); send("alm:shortcut", name); }
+}
+
+/* ---------- Pages web (webviews) ---------- */
+app.on("web-contents-created", (_event, contents) => {
+  if (contents.getType() === "window") {
+    // Les pages web ne reçoivent jamais Node ni de preload, et n'utilisent que nos deux profils.
+    contents.on("will-attach-webview", (e, webPreferences, params) => {
+      if (params.partition !== PART_NORMAL && params.partition !== PART_PRIVATE) return e.preventDefault();
+      delete webPreferences.preload;
+      webPreferences.nodeIntegration = false;
+      webPreferences.contextIsolation = true;
+      webPreferences.sandbox = true;
+      webPreferences.webSecurity = true;
+      webPreferences.allowRunningInsecureContent = false;
+      webPreferences.spellcheck = true;
+    });
+    return;
+  }
+  if (contents.getType() !== "webview") return;
+
+  const id = contents.id;
+  const priv = () => !contents.isDestroyed() && isPrivateSession(contents.session);
+  contents.once("destroyed", () => counts.delete(id));
+  // Cosmétique + compatibilité YouTube : masquage emplacements pub + saut pub vidéo, sans casser le lecteur.
+  contents.on("dom-ready", () => {
+    if (!adblockOn || !adblockEngine.enabled) return;
+    let host = ""; try { host = new URL(contents.getURL()).hostname.toLowerCase(); } catch {}
+    if (host && adblockEngine.isSiteDisabled(host)) return;
+    const css = adblockEngine.cosmeticCss(host, BUILTIN_COSMETIC);
+    if (css) contents.insertCSS(css).catch(() => {});
+    injectYouTube(contents);
+  });
+  // Injection monde principal au plus tôt (best-effort) + réapplication SPA. YouTube UNIQUEMENT sur youtube.com.
+  contents.on("did-start-navigation", (d) => { if (d.isMainFrame && !d.isSameDocument) injectYouTube(contents); });
+  contents.on("did-navigate", () => injectYouTube(contents));
+  // mesure temporaire + instrumentation connexion Google
+  contents.on("did-start-navigation", (d) => { if (d.isMainFrame && !d.isSameDocument && hostOfSafe(d.url) === "accounts.google.com") { try { console.time("alm:accounts-google"); } catch {} } });
+  contents.on("did-stop-loading", () => { let h = ""; try { h = new URL(contents.getURL()).hostname; } catch {} if (h === "accounts.google.com") { try { console.timeEnd("alm:accounts-google"); } catch {} } });
+  const blockAdRedirect = blockAdRedirectFactory(contents);
+  contents.on("will-redirect", (e, url) => { if (!/^https?:\/\//i.test(String(url))) { try { e.preventDefault(); } catch {} return; } blockAdRedirect(e, url); });
+  contents.on("will-navigate", (e, url) => {
+    // seulement http/https (+ internes) ; refuse javascript:, data:, file: venant d'une page web
+    if (!/^https?:\/\//i.test(String(url))) { try { e.preventDefault(); } catch {} return; }
+    blockAdRedirect(e, url);
+  });
+  contents.on("did-start-navigation", (details) => {
+    if (details.isMainFrame && !details.isSameDocument) { counts.set(id, 0); dirty = true; scheduleFlush(); }
+  });
+
+  // Site sans HTTPS fonctionnel : on retombe sur HTTP au lieu d'afficher une erreur.
+  contents.on("did-fail-load", (_e, code, _desc, failedUrl, isMainFrame) => {
+    if (!isMainFrame || !/^https:/i.test(failedUrl)) return;
+    const retryable = code === -100 || code === -101 || code === -102 || code === -107 || code === -113 || code === -118 || (code <= -200 && code > -220);
+    if (!retryable) return;
+    let host;
+    try { host = new URL(failedUrl).hostname; } catch { return; }
+    const t = recentUpgrades.get(host);
+    if (!t || Date.now() - t > 15000 || isLocalHost(host)) return;
+    recentUpgrades.delete(host);
+    httpsFallback.add(host);
+    contents.loadURL(failedUrl.replace(/^https:/i, "http:")).catch(() => {});
+  });
+
+  contents.setWindowOpenHandler(({ url, disposition }) => {
+    if (!/^https?:\/\//i.test(url)) return { action: "deny" };
+    // Bloqueur de pop-ups : fenêtres pub / domaines publicitaires / popups tiers.
+    if (adblockOn && adblockEngine.enabled) {
+      const pageUrl = contents.getURL();
+      const pageHost = hostOfSafe(pageUrl);
+      if (isProtectedUrl(url)) { /* connexion/paiement : jamais bloqué */ }
+      else if (!pageHost || !adblockEngine.isSiteDisabled(pageHost)) {
+        const popupVerdict = adblockEngine.isBlocked(url, { type: "popup", popup: true, sourceUrl: pageUrl, pageUrl });
+        const blockedPopup = popupVerdict.blocked || hostBlocked(hostOfSafe(url));
+        if (blockedPopup) { countBlocked(contents.id, popupVerdict.kind === "tracker" ? "tracker" : "ad"); return { action: "deny" }; }
+      }
+    }
+    send("alm:open-tab", { url, background: disposition === "background-tab", private: priv() });
+    return { action: "deny" };
+  });
+
+  contents.on("before-input-event", handleInput);
+
+  contents.on("context-menu", (_e, p) => {
+    const sep = { type: "separator" };
+    const open = (url) => send("alm:open-tab", { url, background: true, private: priv() });
+    const t = [];
+    if (p.misspelledWord) {
+      (p.dictionarySuggestions || []).slice(0, 5).forEach((s) => t.push({ label: s, click: () => contents.replaceMisspelling(s) }));
+      t.push({ label: "ajouter au dictionnaire", click: () => contents.session.addWordToSpellCheckerDictionary(p.misspelledWord) }, sep);
+    }
+    if (p.linkURL) {
+      t.push(
+        { label: "ouvrir dans un nouvel onglet", click: () => open(p.linkURL) },
+        { label: "copier l’adresse du lien", click: () => clipboard.writeText(p.linkURL) },
+        { label: "enregistrer le lien sous…", click: () => contents.downloadURL(p.linkURL) },
+        sep
+      );
+    }
+    if (p.mediaType === "image" && p.srcURL) {
+      t.push(
+        { label: "ouvrir l’image dans un nouvel onglet", click: () => open(p.srcURL) },
+        { label: "enregistrer l’image sous…", click: () => contents.downloadURL(p.srcURL) },
+        { label: "copier l’image", click: () => contents.copyImageAt(p.x, p.y) },
+        { label: "copier l’adresse de l’image", click: () => clipboard.writeText(p.srcURL) },
+        sep
+      );
+    }
+    if ((p.mediaType === "video" || p.mediaType === "audio") && p.srcURL && /^https?:/i.test(p.srcURL)) {
+      t.push({ label: "enregistrer le média sous…", click: () => contents.downloadURL(p.srcURL) }, sep);
+    }
+    if (p.isEditable) {
+      t.push({ role: "undo", label: "annuler" }, { role: "redo", label: "rétablir" }, sep,
+        { role: "cut", label: "couper" }, { role: "copy", label: "copier" }, { role: "paste", label: "coller" }, { role: "selectAll", label: "tout sélectionner" }, sep);
+    } else if (p.selectionText) {
+      const q = p.selectionText.trim();
+      t.push(
+        { role: "copy", label: "copier" },
+        { label: `rechercher « ${q.slice(0, 24)} »`, click: () => send("alm:search", { query: q, background: true, private: priv() }) }, // moteur choisi dans l'interface (Google / Mon moteur)
+        sep
+      );
+    }
+    const nav = contents.navigationHistory;
+    t.push(
+      { label: "précédent", enabled: nav.canGoBack(), click: () => nav.goBack() },
+      { label: "suivant", enabled: nav.canGoForward(), click: () => nav.goForward() },
+      { label: "actualiser", click: () => contents.reload() },
+      sep,
+      { label: "inspecter", click: () => contents.inspectElement(p.x, p.y) }
+    );
+    Menu.buildFromTemplate(t).popup({ window: win });
+  });
+});
+
+ipcMain.on("alm:adblock", (e, on) => { if (!fromUI(e)) return; adblockOn = !!on; adblockEngine.enabled = adblockOn; });
+
+// Désactiver/activer le bloqueur sur un site précis.
+ipcMain.on("alm:adblock-site", (e, host, on) => {
+  if (!fromUI(e)) return;
+  host = String(host || "").toLowerCase().replace(/^www\./, "");
+  adblockEngine.setSiteDisabled(host, !!on);
+  writeJson("adblock-disabled-sites.json", adblockEngine.listDisabledSites());
+});
+// Règles personnalisées (syntaxe EasyList).
+ipcMain.on("alm:adblock-custom", (e, text) => {
+  if (!fromUI(e)) return;
+  adblockEngine.setCustomFilters(String(text || ""));
+  try { fs.writeFileSync(dataFile("user-filters.txt"), String(text || "")); } catch {}
+});
+// Gérer les listes de filtres.
+ipcMain.on("alm:adblock-list", (e, name, on) => {
+  if (!fromUI(e)) return;
+  const l = filterLists.find((x) => x.name === name);
+  if (l) { l.enabled = !!on; adblockEngine.setListEnabled(name, !!on); writeJson("filter-lists.json", filterLists); }
+});
+// Mise à jour automatique des listes reconnues.
+ipcMain.on("alm:adblock-update", (e) => { if (fromUI(e)) updateFilterLists(); });
+// Mode debug.
+ipcMain.on("alm:adblock-debug", (e, on) => { if (fromUI(e)) adblockDebug = !!on; });
+// Ajouter une liste par URL.
+ipcMain.on("alm:adblock-add-list", (e, name, url) => {
+  if (!fromUI(e)) return;
+  name = String(name || url || "").slice(0, 80); url = String(url || "");
+  if (!/^https?:\/\//i.test(url)) return;
+  if (!filterLists.some((x) => x.url === url)) { filterLists.push({ name, url, enabled: true }); writeJson("filter-lists.json", filterLists); }
+  updateFilterLists();
+});
+
+ipcMain.handle("alm:adblock-state", (e) => {
+  if (!fromUI(e)) return null;
+  return {
+    enabled: adblockOn && adblockEngine.enabled,
+    total, adsTotal, trackersTotal,
+    lists: adblockEngine.listLists(),
+    disabledSites: adblockEngine.listDisabledSites(),
+    customFilters: adblockEngine.getCustomFilters(),
+    filterLists
+  };
+});
+
+const listCacheName = (name) => "list-" + String(name).replace(/[^a-z0-9]+/gi, "_").toLowerCase() + ".txt";
+
+async function updateFilterLists() {
+  for (const l of filterLists) {
+    if (!l.url || l.enabled === false) continue;
+    const cache = dataFile(listCacheName(l.name));
+    try {
+      const res = await fetch(l.url, { headers: { "user-agent": "ALM-Browser-AdBlock" } });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const text = await res.text();
+      adblockEngine.loadFilters(text, l.name, l.url, l.enabled !== false);
+      try { fs.writeFileSync(cache, text); } catch {} // cache disque sérialisé
+      adlog("list updated", l.name);
+    } catch {
+      // repli sur le cache si le téléchargement échoue
+      try { adblockEngine.loadFilters(await fs.promises.readFile(cache, "utf8"), l.name, l.url, l.enabled !== false); adlog("list cache fallback", l.name); } catch {}
+    }
+  }
+  await saveEngineCache();
+}
+
+async function loadCachedLists() { // async, jamais readFileSync bloquant
+  for (const l of filterLists) {
+    if (!l.url || l.enabled === false) continue;
+    try { adblockEngine.loadFilters(await fs.promises.readFile(dataFile(listCacheName(l.name)), "utf8"), l.name, l.url, l.enabled !== false); } catch {}
+  }
+}
+
+async function loadAdBlockState() {
+  const savedLists = readJson("filter-lists.json", null);
+  if (Array.isArray(savedLists) && savedLists.length) filterLists = savedLists;
+  await loadEngineCache(); // moteur chargé depuis le cache disque (engine.bin)
+  await loadCachedLists(); // démarrage non bloquant : on sert d'abord le cache disque (async)
+  for (const l of filterLists) adblockEngine.setListEnabled(l.name, l.enabled !== false);
+  adblockEngine.loadDisabledSites(readJson("adblock-disabled-sites.json", []));
+  try { adblockEngine.setCustomFilters(await fs.promises.readFile(dataFile("user-filters.txt"), "utf8")); } catch {}
+  await saveEngineCache(); // engine.bin sérialisé
+}
+
+const ENGINE_BIN = "engine.bin";
+async function saveEngineCache() { try { await fs.promises.writeFile(dataFile(ENGINE_BIN), adblockEngine.serialize()); } catch {} }
+async function loadEngineCache() { try { adblockEngine.deserialize(await fs.promises.readFile(dataFile(ENGINE_BIN), "utf8")); } catch {} }
+ipcMain.on("alm:fullscreen", (e, on) => { if (fromUI(e) && win) win.setFullScreen(!!on); });
+ipcMain.on("alm:theme", (e, light) => {
+  if (!fromUI(e)) return;
+  state.light = !!light;
+  saveState();
+  try {
+    win.setTitleBarOverlay({ color: light ? "#ffffff" : "#000000", symbolColor: light ? "#000000" : "#ffffff", height: 44 });
+    win.setBackgroundColor(light ? "#ffffff" : "#000000");
+  } catch {}
+});
+ipcMain.on("alm:ready", (e) => {
+  if (!fromUI(e)) return;
+  uiReady = true;
+  while (pendingUrls.length) send("alm:open-tab", { url: pendingUrls.shift(), background: false, private: false });
+});
+
+function openFromArgs(argv) {
+  const urls = argv.filter((a) => /^https?:\/\//i.test(a));
+  urls.forEach((u) => (uiReady ? send("alm:open-tab", { url: u, background: false, private: false }) : pendingUrls.push(u)));
+}
+
+function setupSession(ses, isPrivate) {
+  // User-Agent : Chrome récent, JAMAIS « Electron » ni « ALM »/« alm-browser » (compat YouTube).
+  let ua = app.userAgentFallback
+    .replace(/\s*Electron\/\S+/i, "")
+    .replace(/\s*alm-browser\/\S+/i, "")
+    .replace(/\s*ALM\s+Browser\/\S+/i, "")
+    .replace(/\s*ALM\/\S+/i, "")
+    .replace(/\s+/g, " ").trim();
+  if (!/Chrome\/\d/.test(ua)) ua += " Chrome/131.0.0.0"; // filet : toujours un Chrome récent
+  ses.setUserAgent(ua);
+  // session/partition : cookies + cache conservés pour la session normale (persist:main) ; privé reste éphémère volontaire.
+  try { ses.setSpellCheckerLanguages(["fr", "en-US"]); } catch {}
+  setupPermissions(ses);
+  setupProtection(ses);
+  ses.on("will-download", (_event, item) => trackDownload(item, isPrivate));
+}
+
+if (gotLock) {
+  app.on("second-instance", (_e, argv) => {
+    if (win) {
+      if (win.isMinimized()) win.restore();
+      win.focus();
+    }
+    openFromArgs(argv.slice(1));
+  });
+
+  app.whenReady().then(() => {
+    console.time("alm:app-start"); // mesure temporaire
+    Menu.setApplicationMenu(null);
+    setupSession(session.fromPartition(PART_NORMAL), false);
+    setupSession(session.fromPartition(PART_PRIVATE), true); // en mémoire : rien n'est conservé
+    // préchargement DNS/TLS vers domaines fréquents (connexion + Google + YouTube), sans bloquer.
+    try {
+      const s = session.fromPartition(PART_NORMAL);
+      ["https://www.google.com", "https://accounts.google.com", "https://www.gstatic.com", "https://www.googleapis.com",
+       "https://ssl.gstatic.com", "https://fonts.gstatic.com", "https://www.youtube.com", "https://i.ytimg.com", "https://www.googlevideo.com"]
+        .forEach((u) => { try { s.preconnect(u); } catch {} });
+    } catch {}
+    createWindow(); // fenêtre non bloquée : show:false + ready-to-show ; pas de tâche lourde avant
+    setupAutoUpdater(); // mise à jour auto : check 3 s + 4 h, autoDownload:false, autoInstallOnAppQuit
+    openFromArgs(process.argv.slice(1));
+    app.on("activate", () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
+
+    // bloqueur : moteur chargé depuis cache disque (engine.bin / list-*.txt), aucun téléchargement au démarrage.
+    console.time("alm:create-blocker");
+    loadAdBlockState().then(() => console.timeEnd("alm:create-blocker")).catch(() => console.timeEnd("alm:create-blocker"));
+
+    // mise à jour automatique des listes EN ARRIÈRE-PLAN, après chargement première page, puis toutes les 24 h.
+    const scheduleUpdates = () => {
+      setTimeout(updateFilterLists, 1000); // après première page, une seule fois
+      setInterval(updateFilterLists, 24 * 3600 * 1000);
+    };
+    if (win) { win.once("ready-to-show", () => { console.timeEnd("alm:app-start"); scheduleUpdates(); }); }
+    else scheduleUpdates();
+  });
+}
+
+/* ---------- Comptes & profils (LOT 5) ---------- */
+let accounts = null;
+function getAccounts() { if (!accounts) accounts = new Accounts(app.getPath("userData")); return accounts; }
+function acc(fn) { return (e, ...args) => { if (!fromUI(e)) return { ok: false, error: "expéditeur non autorisé" }; try { return { ok: true, value: fn(getAccounts(), ...args) }; } catch (err) { return { ok: false, error: String((err && err.message) || err) }; } }; }
+
+ipcMain.handle("alm:account-create", acc((a, username, password, displayName) => a.createAccount(String(username), String(password), displayName == null ? "" : String(displayName))));
+ipcMain.handle("alm:account-login", acc((a, username, password) => a.login(String(username), String(password))));
+ipcMain.handle("alm:account-logout", acc((a) => a.logout()));
+ipcMain.handle("alm:account-current", acc((a) => a.current()));
+ipcMain.handle("alm:account-change-password", acc((a, username, oldPassword, newPassword) => a.changePassword(String(username), String(oldPassword), String(newPassword))));
+ipcMain.handle("alm:account-recover", acc((a, username, recoveryCode, newPassword) => a.recoverWithCode(String(username), String(recoveryCode), String(newPassword))));
+ipcMain.handle("alm:account-delete", acc((a, username, password, confirmed) => a.deleteAccount(String(username), String(password), !!confirmed)));
+ipcMain.handle("alm:account-profile", acc((a, username) => a.profile(String(username))));
+ipcMain.handle("alm:password-strength", (e, pw) => { if (!fromUI(e)) return 0; return require("./accounts").passwordStrength(String(pw)); });
+
+/* ---------- Mise à jour automatique (electron-updater, NSIS) ---------- */
+let updateWin = null;
+const isDev = () => !app.isPackaged || process.env.NODE_ENV === "development" || process.env.ALM_DEV === "1"; // mode développeur
+const UPDATE_CHECK_INTERVAL = 4 * 3600 * 1000; // 4 h
+
+function sendUpdate(channel, payload) { if (updateWin && !updateWin.isDestroyed()) updateWin.webContents.send(channel, payload); }
+
+function openUpdateWindow() {
+  if (updateWin && !updateWin.isDestroyed()) { updateWin.focus(); return updateWin; }
+  updateWin = new BrowserWindow({
+    width: 460, height: 360, resizable: false, minimizable: false, maximizable: false,
+    parent: win || undefined, modal: !!win, show: false, title: "mise à jour",
+    backgroundColor: state.light ? "#fff" : "#000", autoHideMenuBar: true,
+    webPreferences: { preload: path.join(__dirname, "preload-update.js"), contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true }
+  });
+  updateWin.setMenuBarVisibility(false);
+  updateWin.loadFile(path.join(__dirname, "update.html"));
+  updateWin.once("ready-to-show", () => updateWin.show());
+  updateWin.on("closed", () => { updateWin = null; });
+  updateWin.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  updateWin.webContents.on("will-navigate", (e) => e.preventDefault());
+  return updateWin;
+}
+
+function setupAutoUpdater() {
+  if (isDev()) { autoUpdater.logger = console; }
+  // autoDownload:false (on demande l'accord) ; autoInstallOnAppQuit:true (« plus tard » -> installe à la prochaine fermeture).
+  autoUpdater.autoDownload = false;
+  autoUpdater.autoInstallOnAppQuit = true;
+  // HTTPS + vérification hash/signature electron-updater ; ne jamais exécuter un fichier non vérifié ; token GitHub JAMAIS embarqué.
+
+  autoUpdater.on("checking-for-update", () => { sendUpdate("alm:update-status", { state: "checking" }); send("alm:update-status", { state: "checking" }); });
+  autoUpdater.on("update-available", (info) => {
+    const payload = { state: "available", version: info && info.version, notes: releaseNotesText(info && info.releaseNotes), current: app.getVersion() };
+    openUpdateWindow(); sendUpdate("alm:update", payload); send("alm:update-status", payload);
+  });
+  autoUpdater.on("update-not-available", (info) => { sendUpdate("alm:update", { state: "none", version: info && info.version }); send("alm:update-status", { state: "none" }); });
+  autoUpdater.on("download-progress", (p) => { const payload = { state: "downloading", percent: p && p.percent, transferred: p && p.transferred, total: p && p.total, bytesPerSecond: p && p.bytesPerSecond }; sendUpdate("alm:update", payload); send("alm:update-status", payload); });
+  autoUpdater.on("update-downloaded", (info) => { const payload = { state: "downloaded", version: info && info.version, notes: releaseNotesText(info && info.releaseNotes) }; sendUpdate("alm:update", payload); send("alm:update-status", payload); });
+  // erreurs (hors ligne, téléchargement interrompu...) sans bloquer l'app
+  autoUpdater.on("error", (err) => { const msg = String((err && err.message) || err); sendUpdate("alm:update", { state: "error", message: msg }); send("alm:update-status", { state: "error", message: msg }); });
+
+  // vérification 3 s après l'ouverture (ne ralentit pas le lancement), puis toutes les 4 h
+  setTimeout(() => checkForUpdates(), 3000);
+  setInterval(() => checkForUpdates(), UPDATE_CHECK_INTERVAL);
+}
+
+function releaseNotesText(notes) {
+  if (!notes) return "";
+  if (typeof notes === "string") return notes;
+  if (Array.isArray(notes)) return notes.map((n) => (typeof n === "string" ? n : (n && n.note) || "")).filter(Boolean).join("\n");
+  return String(notes);
+}
+
+async function checkForUpdates() {
+  if (isDev()) return; // pas de mise à jour en développement
+  try { await autoUpdater.checkForUpdates(); } catch (e) { send("alm:update-status", { state: "error", message: String((e && e.message) || e) }); }
+}
+
+/* IPC mise à jour */
+const fromUpdate = (e) => updateWin && !updateWin.isDestroyed() && e.sender === updateWin.webContents;
+ipcMain.on("alm:update-check", (e) => { if (fromUI(e) || fromUpdate(e)) checkForUpdates(); });
+ipcMain.on("alm:update-download", (e) => { if (fromUpdate(e) || fromUI(e)) autoUpdater.downloadUpdate().catch(() => {}); });
+ipcMain.on("alm:update-install", (e) => { if (fromUpdate(e) || fromUI(e)) { try { autoUpdater.quitAndInstall(false, true); } catch {} } });
+ipcMain.on("alm:update-later", (e) => { if (fromUpdate(e)) updateWin.close(); }); // « plus tard » : autoInstallOnAppQuit
+ipcMain.on("alm:update-open", (e) => { if (fromUI(e)) openUpdateWindow(); });
+ipcMain.handle("alm:app-version", (e) => { if (fromUI(e) || fromUpdate(e)) return app.getVersion(); return null; });
+
+/* Mode développeur : publier une mise à jour — UNIQUEMENT hors version distribuée. Token GH_TOKEN en env, jamais embarqué. */
+ipcMain.handle("alm:is-dev", (e) => { if (fromUI(e)) return isDev(); return false; });
+ipcMain.on("alm:release", (e, bump, notes) => {
+  if (!fromUI(e) || !isDev()) return; // désactivé dans la version distribuée
+  const { spawn } = require("node:child_process");
+  const args = ["run", "release", "--", String(bump || "patch"), String(notes || "")];
+  try { spawn(process.platform === "win32" ? "npm.cmd" : "npm", args, { cwd: app.getAppPath(), env: process.env, stdio: "inherit", shell: true }).unref(); } catch {}
+});
+
+app.on("before-quit", flushWrites);
+app.on("window-all-closed", () => {
+  if (process.platform !== "darwin") app.quit();
+});
