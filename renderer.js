@@ -5,6 +5,8 @@ const address = $("address");
 const homePage = $("homePage");
 const errorPage = $("errorPage");
 const HOME = "alm://home";
+// macOS : les feux rouge/jaune/vert sont natifs, la barre de titre doit leur laisser la place.
+if (window.alm && window.alm.platform === "darwin") document.body.classList.add("mac");
 const COSMETIC_CSS = [
   "ins.adsbygoogle", "ins[data-ad-client]", "iframe[src*='doubleclick.net']", "iframe[src*='googlesyndication.com']",
   "iframe[src*='googleads']", "div[id^='google_ads_iframe']", "div[id^='div-gpt-ad']", ".adsbygoogle", "a[href*='doubleclick.net']"
@@ -274,7 +276,10 @@ function createView(tab, url) {
   const view = document.createElement("webview");
   view.className = "browser-view hidden";
   view.setAttribute("partition", tab.private ? "alm-private" : "persist:main");
-  if (settingsAllowPopups()) view.setAttribute("allowpopups", ""); // réglage : fenêtres pop-up
+  // Toujours déclarer allowpopups : sinon Chromium bloque window.open sans nous
+  // prévenir, et une popup automatique ne serait pas comptée dans le bloqueur.
+  // Le processus principal décide ensuite (réglage + action utilisateur réelle).
+  view.setAttribute("allowpopups", "");
   view.setAttribute("src", url);
   const refresh = () => { if (activeId === tab.id) syncToolbar(); };
 
@@ -1929,6 +1934,27 @@ if (window.alm) {
     if (panelKind === "shield") renderPanel();
   });
   window.alm.setAdblock(adblockOn);
+  // Mise à jour : écran « mise à jour… » intégré à la fenêtre principale (aucune fenêtre séparée).
+  if (window.alm.onBootUpdate) {
+    window.alm.onBootUpdate((d) => {
+      const el = $("bootUpdate");
+      if (!el) return;
+      if (!d || d.state === "hidden") { el.classList.add("hidden"); return; }
+      el.classList.remove("hidden");
+      const text = $("bootText"), fill = $("bootFill");
+      if (d.state === "downloading") {
+        const pct = Math.max(0, Math.min(100, Number(d.percent) || 0));
+        text.textContent = "mise à jour… " + Math.round(pct) + " %";
+        fill.style.transform = "scaleX(" + (pct / 100) + ")";
+      } else if (d.state === "downloaded") {
+        text.textContent = "mise à jour prête, redémarrage…";
+        fill.style.transform = "scaleX(1)";
+      } else {
+        text.textContent = "mise à jour…";
+        fill.style.transform = "scaleX(0)";
+      }
+    });
+  }
   // Mise à jour : automatique et silencieuse. On ne montre un message que si l'utilisateur
   // a lancé une recherche manuelle, ou quand une mise à jour est prête (toast discret).
   if (window.alm.onUpdateStatus) {

@@ -28,6 +28,27 @@ try {
 } catch {}
 function saveSettings() { try { fs.writeFileSync(settingsPath, JSON.stringify(settings)); } catch {} }
 
+/* ---------- Trace des fenêtres / onglets / popups ----------
+   Journal horodaté dans userData/window-trace.log : toute création de fenêtre ou
+   d'onglet, toute demande window.open et toute navigation principale. Sert à
+   prouver qu'aucune ouverture parasite ne se produit. Rotation à 1 Mo. */
+const windowTracePath = path.join(app.getPath("userData"), "window-trace.log");
+let traceWrites = 0;
+function traceWindow(kind, data, withStack) {
+  try {
+    if (++traceWrites % 200 === 0) {
+      try { if (fs.statSync(windowTracePath).size > 1024 * 1024) fs.renameSync(windowTracePath, windowTracePath + ".old"); } catch {}
+    }
+    const stack = withStack ? " | " + String((new Error().stack || "").split("\n").slice(2, 6).join(" <- ")) : "";
+    fs.appendFile(windowTracePath, `${new Date().toISOString()} ${kind} ${JSON.stringify(data || {})}${stack}\n`, () => {});
+  } catch {}
+}
+app.on("browser-window-created", (_e, w) => {
+  let type = "window";
+  try { type = w.webContents.getType(); } catch {}
+  traceWindow("BrowserWindow", { id: w.id, type, visible: w.isVisible() }, true);
+});
+
 /* ---- Mode debug adblock : journalise les requêtes pendant les pubs ----
    Activer : ALM_ADBLOCK_DEBUG=1 (variable d'environnement) ou réglage debug. */
 const ADBLOCK_DEBUG = /^(1|true|yes|on)$/i.test(process.env.ALM_ADBLOCK_DEBUG || "");
@@ -57,6 +78,24 @@ try {
 
 const PART_NORMAL = "persist:main"; // session persistante : cookies, cache HTTP, connexions conservés
 const PART_PRIVATE = "alm-private";
+
+/* ---------- Journal global des erreurs (Windows et macOS) ----------
+   Aucun dialogue d'erreur : uncaughtException et unhandledRejection sont écrits
+   dans userData/crash.log, avec rotation, puis l'application continue. */
+const crashLogPath = path.join(app.getPath("userData"), "crash.log");
+function logCrash(kind, err) {
+  try {
+    const detail = err && (err.stack || err.message || String(err)) || String(err);
+    try { if (fs.statSync(crashLogPath).size > 1024 * 1024) fs.renameSync(crashLogPath, crashLogPath + ".old"); } catch {}
+    fs.appendFileSync(crashLogPath, `[${new Date().toISOString()}] ${kind} ${detail}\n`);
+  } catch {}
+  try { console.error("ALM " + kind + ":", err); } catch {}
+}
+process.on("uncaughtException", (err) => logCrash("uncaughtException", err));
+process.on("unhandledRejection", (reason) => logCrash("unhandledRejection", reason));
+
+const IS_MAC = process.platform === "darwin";
+const RELEASES_URL = "https://github.com/FREYXXx10/Almera-Browser/releases/latest";
 
 let win = null;
 let uiReady = false;
@@ -560,8 +599,11 @@ function createWindow() {
     backgroundColor: light ? "#ffffff" : "#000000",
     title: "ALM Browser",
     icon: path.join(__dirname, "build", "icon.png"),
-    titleBarStyle: "hidden",
-    titleBarOverlay: { color: light ? "#ffffff" : "#000000", symbolColor: light ? "#000000" : "#ffffff", height: 44 },
+    // macOS : barre native masquée avec boutons rouge/jaune/vert (hiddenInset).
+    // Windows : overlay natif minimiser/agrandir/fermer, dessiné aux couleurs du thème.
+    ...(IS_MAC
+      ? { titleBarStyle: "hiddenInset", trafficLightPosition: { x: 15, y: 15 } }
+      : { titleBarStyle: "hidden", titleBarOverlay: { color: light ? "#ffffff" : "#000000", symbolColor: light ? "#000000" : "#ffffff", height: 46 } }),
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
@@ -661,7 +703,42 @@ function handleInput(event, input) {
 }
 
 /* ---------- Pages web (webviews) ---------- */
+// Script installé dans la page : marque chaque window.open comme provenant ou
+// non d'une action utilisateur réelle (événement isTrusted, < 1,5 s).
+const POPUP_GUARD_JS = `(function(){
+  if (window.__almPopupGuard) return;
+  window.__almPopupGuard = true;
+  var trustedAt = 0;
+  function mark(e){ if (e && e.isTrusted) { trustedAt = Date.now(); window.__almTrustedAt = trustedAt; } }
+  ['pointerdown','mousedown','mouseup','click','auxclick','keydown','touchstart','pointerup','submit'].forEach(function(t){
+    document.addEventListener(t, mark, true);
+  });
+  window.__almTrustedAt = 0;
+  var origOpen = window.open;
+  window.open = function(){
+    window.__almPopupAt = Date.now();
+    window.__almPopupTrusted = (Date.now() - trustedAt) < 1500;
+    return origOpen.apply(window, arguments);
+  };
+})();`;
+// Lu par le processus principal : true seulement si la pop-up suit un vrai geste.
+const POPUP_TRUST_JS = `(function(){
+  try {
+    var now = Date.now();
+    var at = Number(window.__almPopupAt) || 0;
+    if (at && (now - at) < 2500) {
+      var ok = window.__almPopupTrusted === true;
+      window.__almPopupTrusted = false; window.__almPopupAt = 0;
+      return ok;
+    }
+    // Pas de window.open scripté : un lien target=_blank suit un événement fiable récent.
+    var t = Number(window.__almTrustedAt) || 0;
+    return !!(window.__almPopupGuard && t && (now - t) < 1500);
+  } catch (e) { return false; }
+})()`;
+
 app.on("web-contents-created", (_event, contents) => {
+  traceWindow("webContents", { id: contents.id, type: contents.getType(), url: contents.getURL() }, true);
   if (contents.getType() === "window") {
     // Les pages web ne reçoivent jamais Node ni de preload, et n'utilisent que nos deux profils.
     contents.on("will-attach-webview", (e, webPreferences, params) => {
@@ -679,7 +756,13 @@ app.on("web-contents-created", (_event, contents) => {
   if (contents.getType() !== "webview") return;
 
   const id = contents.id;
+  traceWindow("webview", { id, url: contents.getURL(), partition: (() => { try { return contents.session.getPartition ? contents.session.getPartition() : ""; } catch { return ""; } })() }, true);
   try { contents.setBackgroundThrottling(settings.backgroundThrottling !== false); } catch {}
+  // Garde pop-ups : un petit script (monde principal) note si window.open vient
+  // d'un vrai clic/clavier (événement isTrusted) ou d'un script automatique.
+  // Cela évite de dépendre de navigator.userActivation, que Chromium consomme
+  // au moment même où la pop-up s'ouvre (le contrôle arrivait donc toujours faux).
+  contents.on("dom-ready", () => { contents.executeJavaScript(POPUP_GUARD_JS, false).catch(() => {}); });
   const priv = () => !contents.isDestroyed() && isPrivateSession(contents.session);
   contents.once("destroyed", () => counts.delete(id));
   // Cosmétique + compatibilité YouTube : masquage emplacements pub + saut pub vidéo, sans casser le lecteur.
@@ -701,8 +784,13 @@ app.on("web-contents-created", (_event, contents) => {
   contents.on("did-start-navigation", (d) => { if (d.isMainFrame && !d.isSameDocument && hostOfSafe(d.url) === "accounts.google.com") { try { console.time("alm:accounts-google"); } catch {} } });
   contents.on("did-stop-loading", () => { let h = ""; try { h = new URL(contents.getURL()).hostname; } catch {} if (h === "accounts.google.com") { try { console.timeEnd("alm:accounts-google"); } catch {} } });
   const blockAdRedirect = blockAdRedirectFactory(contents);
-  contents.on("will-redirect", (e, url) => { if (!/^https?:\/\//i.test(String(url))) { try { e.preventDefault(); } catch {} return; } blockAdRedirect(e, url); });
+  contents.on("will-redirect", (e, url) => {
+    traceWindow("will-redirect", { id, url: String(url), page: contents.getURL() });
+    if (!/^https?:\/\//i.test(String(url))) { try { e.preventDefault(); } catch {} return; }
+    blockAdRedirect(e, url);
+  });
   contents.on("will-navigate", (e, url) => {
+    traceWindow("will-navigate", { id, url: String(url), page: contents.getURL() });
     // seulement http/https (+ internes) ; refuse javascript:, data:, file: venant d'une page web
     if (!/^https?:\/\//i.test(String(url))) { try { e.preventDefault(); } catch {} return; }
     blockAdRedirect(e, url);
@@ -726,19 +814,56 @@ app.on("web-contents-created", (_event, contents) => {
   });
 
   contents.setWindowOpenHandler(({ url, disposition }) => {
-    if (!/^https?:\/\//i.test(url)) return { action: "deny" };
+    const pageUrl = contents.getURL();
+    const pageHost = hostOfSafe(pageUrl);
+    if (!/^https?:\/\//i.test(url)) {
+      traceWindow("popup-refuse", { id, url: String(url), disposition, page: pageUrl, reason: "protocole" });
+      return { action: "deny" };
+    }
     // Bloqueur de pop-ups : fenêtres pub / domaines publicitaires / popups tiers.
     if (adblockOn && adblockEngine.enabled) {
-      const pageUrl = contents.getURL();
-      const pageHost = hostOfSafe(pageUrl);
       if (isProtectedUrl(url)) { /* connexion/paiement : jamais bloqué */ }
       else if (!pageHost || !adblockEngine.isSiteDisabled(pageHost)) {
         const popupVerdict = adblockEngine.isBlocked(url, { type: "popup", popup: true, sourceUrl: pageUrl, pageUrl });
         const blockedPopup = popupVerdict.blocked || hostBlocked(hostOfSafe(url));
-        if (blockedPopup) { countBlocked(contents.id, popupVerdict.kind === "tracker" ? "tracker" : "ad"); return { action: "deny" }; }
+        if (blockedPopup) {
+          countBlocked(contents.id, popupVerdict.kind === "tracker" ? "tracker" : "ad");
+          traceWindow("popup-refuse", { id, url, disposition, page: pageUrl, reason: "bloqueur" });
+          return { action: "deny" };
+        }
       }
     }
-    send("alm:open-tab", { url, background: disposition === "background-tab" || settings.openLinksBackground !== false, private: priv() });
+    // Connexion / paiement : on n'applique jamais la règle de geste (un site peut
+    // ouvrir sa fenêtre d'authentification juste après un échange réseau).
+    if (isProtectedUrl(url)) {
+      traceWindow("popup-autorise", { id, url, disposition, page: pageUrl, reason: "connexion/paiement" });
+      send("alm:open-tab", { url, background: disposition === "background-tab" || settings.openLinksBackground !== false, private: priv() });
+      return { action: "deny" };
+    }
+    // Réglage « autoriser les fenêtres pop-up » désactivé : on refuse tout, mais
+    // on le compte (avant, Chromium bloquait sans que le compteur ne bouge).
+    if (settings.allowPopups === false) {
+      countBlocked(contents.id, "ad", "popup (réglage) " + url);
+      traceWindow("popup-refuse", { id, url, disposition, page: pageUrl, reason: "réglage allowPopups" });
+      return { action: "deny" };
+    }
+    // Une page ne peut pas ouvrir un onglet sans action réelle de l'utilisateur.
+    // Le script POPUP_GUARD_JS a noté si window.open vient d'un vrai clic.
+    // Un window.open automatique (pub, redirection, script) est refusé et compté.
+    contents.executeJavaScript(POPUP_TRUST_JS, false)
+      .then((active) => {
+        if (!active) {
+          countBlocked(contents.id, "ad", "popup sans action " + url);
+          traceWindow("popup-refuse", { id, url, disposition, page: pageUrl, reason: "sans action utilisateur" });
+          return;
+        }
+        traceWindow("popup-autorise", { id, url, disposition, page: pageUrl });
+        send("alm:open-tab", { url, background: disposition === "background-tab" || settings.openLinksBackground !== false, private: priv() });
+      })
+      .catch(() => {
+        countBlocked(contents.id, "ad", "popup sans action " + url);
+        traceWindow("popup-refuse", { id, url, disposition, page: pageUrl, reason: "vérification impossible" });
+      });
     return { action: "deny" };
   });
 
@@ -1012,6 +1137,7 @@ ipcMain.on("alm:theme", (e, light) => {
 ipcMain.on("alm:ready", (e) => {
   if (!fromUI(e)) return;
   uiReady = true;
+  if (bootUpdateState) send("alm:boot-update", bootUpdateState);
   while (pendingUrls.length) send("alm:open-tab", { url: pendingUrls.shift(), background: false, private: false });
 });
 
@@ -1083,6 +1209,89 @@ function setupSession(ses, isPrivate) {
   ses.on("will-download", (_event, item) => trackDownload(item, isPrivate));
 }
 
+/* ---------- Menu macOS natif (Fichier, Édition, Affichage, Fenêtre) ---------- */
+function buildApplicationMenu() {
+  if (!IS_MAC) { Menu.setApplicationMenu(null); return; }
+  const sc = (name) => () => send("alm:shortcut", name);
+  const template = [
+    {
+      label: "ALM Browser",
+      submenu: [
+        { role: "about", label: "à propos d'alm" },
+        { type: "separator" },
+        { label: "vérifier les mises à jour…", click: () => applyUpdateNow() },
+        { type: "separator" },
+        { role: "services", label: "services" },
+        { type: "separator" },
+        { role: "hide", label: "masquer alm" },
+        { role: "hideOthers", label: "masquer les autres" },
+        { role: "unhide", label: "tout afficher" },
+        { type: "separator" },
+        { role: "quit", label: "quitter alm" }
+      ]
+    },
+    {
+      label: "Fichier",
+      submenu: [
+        { label: "nouvel onglet", accelerator: "CmdOrCtrl+T", click: sc("new-tab") },
+        { label: "nouvel onglet privé", accelerator: "CmdOrCtrl+Shift+N", click: sc("private-tab") },
+        { type: "separator" },
+        { label: "fermer l'onglet", accelerator: "CmdOrCtrl+W", click: sc("close-tab") },
+        { label: "rouvrir l'onglet fermé", accelerator: "CmdOrCtrl+Shift+T", click: sc("reopen-tab") },
+        { type: "separator" },
+        { role: "close", label: "fermer la fenêtre" }
+      ]
+    },
+    {
+      label: "Édition",
+      submenu: [
+        { role: "undo", label: "annuler" },
+        { role: "redo", label: "rétablir" },
+        { type: "separator" },
+        { role: "cut", label: "couper" },
+        { role: "copy", label: "copier" },
+        { role: "paste", label: "coller" },
+        { role: "selectAll", label: "tout sélectionner" }
+      ]
+    },
+    {
+      label: "Affichage",
+      submenu: [
+        { label: "recharger", accelerator: "CmdOrCtrl+R", click: sc("reload") },
+        { label: "recharger sans cache", accelerator: "CmdOrCtrl+Shift+R", click: sc("reload-hard") },
+        { type: "separator" },
+        { label: "barre d'adresse", accelerator: "CmdOrCtrl+L", click: sc("focus-address") },
+        { label: "rechercher dans la page", accelerator: "CmdOrCtrl+F", click: sc("find") },
+        { label: "imprimer", accelerator: "CmdOrCtrl+P", click: sc("print") },
+        { type: "separator" },
+        { label: "zoom avant", accelerator: "CmdOrCtrl+=", click: sc("zoom-in") },
+        { label: "zoom arrière", accelerator: "CmdOrCtrl+-", click: sc("zoom-out") },
+        { label: "zoom réel", accelerator: "CmdOrCtrl+0", click: sc("zoom-reset") },
+        { type: "separator" },
+        { role: "togglefullscreen", label: "plein écran" },
+        { role: "toggleDevTools", label: "outils de développement" }
+      ]
+    },
+    {
+      label: "Fenêtre",
+      submenu: [
+        { role: "minimize", label: "réduire" },
+        { role: "zoom", label: "agrandir" },
+        { type: "separator" },
+        { role: "front", label: "tout ramener au premier plan" }
+      ]
+    },
+    {
+      label: "Aide",
+      submenu: [
+        { label: "dernière version (GitHub)", click: () => { try { shell.openExternal(RELEASES_URL).catch(() => {}); } catch {} } },
+        { label: "signaler un problème", click: () => { try { shell.openExternal("https://github.com/FREYXXx10/Almera-Browser/issues").catch(() => {}); } catch {} } }
+      ]
+    }
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
 if (gotLock) {
   app.on("second-instance", (_e, argv) => {
     if (win) {
@@ -1094,7 +1303,7 @@ if (gotLock) {
 
   app.whenReady().then(() => {
     console.time("alm:app-start"); // mesure temporaire
-    Menu.setApplicationMenu(null);
+    buildApplicationMenu();
     setupSession(session.fromPartition(PART_NORMAL), false);
     setupSession(session.fromPartition(PART_PRIVATE), true); // en mémoire : rien n'est conservé
     loadExtensions(); // extensions locales installées (si activées)
@@ -1152,7 +1361,6 @@ ipcMain.handle("alm:password-strength", (e, pw) => { if (!fromUI(e)) return 0; r
    - Nouveau contrôle toutes les 2 h. Erreurs silencieuses : jamais de blocage du démarrage.
    - HTTPS + vérification sha512 par electron-updater. Aucun token GitHub dans l'exe. */
 let updateWin = null;
-let splashWin = null;
 let updaterReady = false;
 let manualUpdate = false;
 let directUpdateInProgress = false;
@@ -1162,16 +1370,35 @@ let lastUpdateStatus = null;
 let lastUpdateEventAt = 0;
 let startupSplash = false;
 let splashTimer = 0;
+let bootUpdateState = null; // état affiché dans la fenêtre principale (plus de fenêtre séparée)
 let installingUpdate = false;
 const isDev = () => !app.isPackaged || process.env.NODE_ENV === "development" || process.env.ALM_DEV === "1"; // mode développeur
+/* macOS : l'auto-update de electron-updater exige une app signée. Sans signature,
+   on ne lance aucun contrôle (aucune erreur) et on renvoie vers la page de
+   téléchargement de la dernière version. */
+let macSignedCache = null;
+function macAutoUpdateAllowed() {
+  if (!IS_MAC || !app.isPackaged) return true;
+  if (macSignedCache !== null) return macSignedCache;
+  try {
+    const { spawnSync } = require("node:child_process");
+    const r = spawnSync("codesign", ["-dv", "--verbose=0", app.getPath("exe")], { stdio: "ignore", timeout: 5000 });
+    macSignedCache = r.status === 0;
+  } catch { macSignedCache = false; }
+  return macSignedCache;
+}
+function openManualDownload() {
+  const payload = { state: "manual", url: RELEASES_URL, current: app.getVersion(), auto: false };
+  lastUpdateStatus = payload;
+  send("alm:update-status", payload);
+  try { shell.openExternal(RELEASES_URL).catch(() => {}); } catch {}
+}
 const UPDATE_CHECK_INTERVAL = 2 * 3600 * 1000; // 2 h
 const UPDATE_STARTUP_GATE = 2200;              // attente max du contrôle avant d'afficher la fenêtre
 const UPDATE_SPLASH_MAX = 20000;               // au-delà, on laisse naviguer (téléchargement en fond)
 
 function sendUpdate(channel, payload) {
-  for (const w of [updateWin, splashWin]) {
-    if (w && !w.isDestroyed()) w.webContents.send(channel, payload);
-  }
+  if (updateWin && !updateWin.isDestroyed()) updateWin.webContents.send(channel, payload);
 }
 
 function emitUpdate(payload) {
@@ -1207,43 +1434,25 @@ function openUpdateWindow() {
   return updateWin;
 }
 
-/* Petit écran de démarrage monochrome, affiché à la place de la fenêtre principale
-   quand une mise à jour est déjà en train de se télécharger très vite. */
-function openSplash() {
-  if (splashWin && !splashWin.isDestroyed()) return splashWin;
-  splashWin = new BrowserWindow({
-    width: 430, height: 240, frame: false, resizable: false, minimizable: false, maximizable: false,
-    closable: false, show: false, skipTaskbar: true, alwaysOnTop: true, title: "mise à jour",
-    backgroundColor: "#000", autoHideMenuBar: true,
-    webPreferences: { preload: path.join(__dirname, "preload-update.js"), contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true }
-  });
-  splashWin.setMenuBarVisibility(false);
-  splashWin.loadFile(path.join(__dirname, "update-splash.html"));
-  splashWin.once("ready-to-show", () => { if (splashWin && !splashWin.isDestroyed()) splashWin.show(); });
-  splashWin.webContents.once("did-finish-load", () => {
-    if (lastUpdateStatus && splashWin && !splashWin.isDestroyed()) splashWin.webContents.send("alm:update", lastUpdateStatus);
-  });
-  splashWin.on("closed", () => {
-    splashWin = null;
-    if (startupSplash) { startupSplash = false; releaseStartupHold(); }
-  });
-  splashWin.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
-  splashWin.webContents.on("will-navigate", (e) => e.preventDefault());
-  return splashWin;
+function sendBootUpdate(payload) {
+  bootUpdateState = payload;
+  if (payload) send("alm:boot-update", payload);
 }
-
 function closeSplash() {
   clearTimeout(splashTimer);
   splashTimer = 0;
   startupSplash = false;
-  if (splashWin && !splashWin.isDestroyed()) splashWin.close();
-  splashWin = null;
+  bootUpdateState = null;
+  send("alm:boot-update", { state: "hidden" });
 }
 
-function startSplash() {
+function startSplash(version) {
   if (startupSplash) return;
   startupSplash = true;
-  openSplash();
+  // L'écran « mise à jour… » est un calque dans la fenêtre principale : aucune
+  // fenêtre supplémentaire ne s'ouvre toute seule.
+  sendBootUpdate({ state: "available", version: version || "" });
+  releaseStartupHold();
   clearTimeout(splashTimer);
   splashTimer = setTimeout(() => {
     if (!startupSplash) return;
@@ -1288,6 +1497,7 @@ function releaseNotesText(notes) {
 function setupAutoUpdater() {
   if (updaterReady) return;
   updaterReady = true;
+  if (!macAutoUpdateAllowed()) { releaseStartupHold(); return; } // macOS non signé : pas d'auto-update
   autoUpdater.logger = console;
   if (isDev()) { releaseStartupHold(); return; } // pas de mise à jour en développement
   autoUpdater.autoDownload = true;
@@ -1300,19 +1510,21 @@ function setupAutoUpdater() {
     updateReadyInfo = null;
     const payload = { state: "available", version: info && info.version, notes: releaseNotesText(info && info.releaseNotes) };
     if (manualUpdate) openUpdateWindow();
-    else if (startupHold) startSplash(); // petite mise à jour : écran « mise à jour… » au lieu de la fenêtre
+    else if (startupHold) startSplash(info && info.version); // calque « mise à jour… » dans la fenêtre principale
     emitUpdate(payload);
     console.log("alm:update: disponible", (info && info.version) || "", manualUpdate ? "(manuel)" : "(auto)");
   });
 
   autoUpdater.on("update-not-available", (info) => {
     emitUpdate({ state: "none", version: info && info.version });
+    if (startupSplash) closeSplash();
     if (startupHold) releaseStartupHold();
     if (manualUpdate) { directUpdateInProgress = false; manualUpdate = false; }
   });
 
   autoUpdater.on("download-progress", (p) => {
     emitUpdate({ state: "downloading", percent: p && p.percent, transferred: p && p.transferred, total: p && p.total, bytesPerSecond: p && p.bytesPerSecond });
+    if (startupSplash) sendBootUpdate({ state: "downloading", percent: p && p.percent });
   });
 
   autoUpdater.on("update-downloaded", (info) => {
@@ -1320,8 +1532,9 @@ function setupAutoUpdater() {
     const wasManual = manualUpdate;
     const payload = { state: "downloaded", version: info && info.version, notes: releaseNotesText(info && info.releaseNotes) };
     if (!wasManual && startupSplash) {
-      // Cas idéal : mise à jour rapide au démarrage -> installation sans aucune fenêtre.
+      // Cas idéal : mise à jour rapide au démarrage -> calque puis installation silencieuse.
       clearTimeout(splashTimer);
+      sendBootUpdate({ state: "downloaded", version: (info && info.version) || "" });
       emitUpdate(payload);
       setTimeout(installSilently, 800);
       return;
@@ -1365,6 +1578,7 @@ function setupAutoUpdater() {
 }
 
 function checkForUpdates() {
+  if (!macAutoUpdateAllowed()) return Promise.resolve(null); // macOS non signé : lien manuel
   if (isDev()) return Promise.resolve(null); // pas de mise à jour en développement
   if (updateCheckPromise) return updateCheckPromise; // jamais deux contrôles en parallèle
   updateCheckPromise = autoUpdater.checkForUpdates()
@@ -1376,6 +1590,7 @@ function checkForUpdates() {
 /* Recherche MANUELLE (réglages → rechercher une mise à jour) : ouvre la fenêtre de contrôle.
    Le téléchargement reste automatique ; l'installation attend le clic « redémarrer et installer ». */
 async function applyUpdateNow() {
+  if (!macAutoUpdateAllowed()) { openManualDownload(); return; } // macOS non signé : lien GitHub
   if (isDev()) { send("alm:update-status", { state: "error", message: "mise à jour désactivée en développement", auto: false }); return; }
   if (directUpdateInProgress) { manualUpdate = true; openUpdateWindow(); return; }
   manualUpdate = true;
@@ -1407,8 +1622,8 @@ async function applyUpdateNow() {
 }
 
 /* IPC mise à jour */
-const fromUpdate = (e) => [updateWin, splashWin].some((w) => w && !w.isDestroyed() && e.sender === w.webContents);
-ipcMain.on("alm:update-check", (e) => { if (fromUI(e) || fromUpdate(e)) checkForUpdates(); });
+const fromUpdate = (e) => !!(updateWin && !updateWin.isDestroyed() && e.sender === updateWin.webContents);
+ipcMain.on("alm:update-check", (e) => { if (fromUI(e) || fromUpdate(e)) { if (!macAutoUpdateAllowed()) openManualDownload(); else checkForUpdates(); } });
 ipcMain.on("alm:update-apply", (e) => { if (fromUI(e) || fromUpdate(e)) applyUpdateNow(); });
 ipcMain.on("alm:update-download", (e) => { if (fromUpdate(e) || fromUI(e)) autoUpdater.downloadUpdate().catch(() => {}); });
 ipcMain.on("alm:update-install", (e) => { if (fromUpdate(e) || fromUI(e)) installSilently(); });
@@ -1420,6 +1635,7 @@ ipcMain.on("alm:update-later", (e) => {
 });
 ipcMain.on("alm:update-open", (e) => {
   if (!fromUI(e)) return;
+  if (!macAutoUpdateAllowed()) { openManualDownload(); return; } // macOS non signé : page de téléchargement
   manualUpdate = true;
   openUpdateWindow(); // la fenêtre reçoit le dernier état connu
 });

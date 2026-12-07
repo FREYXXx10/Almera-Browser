@@ -52,6 +52,18 @@ Aucun token personnel n'est nécessaire pour cette méthode. Le dépôt doit res
 
 Si le code doit rester privé : créer un second dépôt **public** qui ne contient que les Releases, et pointer `build.publish.owner/repo` vers ce dépôt.
 
+### 3. macOS (.dmg)
+
+Le workflow `.github/workflows/build-mac.yml` se déclenche **après** le workflow Windows (ou manuellement) et ajoute les fichiers macOS à la même Release :
+
+- `ALM Browser-x.y.z-arm64.dmg` / `-x64.dmg`
+- `ALM Browser-x.y.z-arm64.zip` / `-x64.zip`
+- `latest-mac.yml`
+
+Sans secrets Apple, le DMG n'est pas signé : Gatekeeper affiche un avertissement au premier lancement (clic droit → **Ouvrir**, ou `xattr -cr "/Applications/ALM Browser.app"`), et la mise à jour automatique macOS est désactivée au profit d'un lien de téléchargement. Avec `CSC_LINK`, `CSC_KEY_PASSWORD`, `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD` et `APPLE_TEAM_ID`, la build est signée, notarisée et se met à jour toute seule. Détails complets : [MAC.md](MAC.md).
+
+Le nettoyage des assets dans `scripts/release.js` ne supprime que les fichiers Windows : un `.dmg` déjà envoyé par `build-mac` n'est jamais effacé.
+
 ## premier test (une seule fois)
 
 1. Installer l'ancienne version (2.1.9 ou antérieure).

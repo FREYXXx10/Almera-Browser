@@ -3,7 +3,8 @@ const { contextBridge, ipcRenderer } = require("electron");
 const on = (channel) => (cb) => ipcRenderer.on(channel, (_e, data) => cb(data));
 
 contextBridge.exposeInMainWorld("alm", {
-  version: "2.1.10",
+  version: "2.1.11",
+  platform: process.platform,
   onOpenTab: on("alm:open-tab"),
   onSearch: on("alm:search"),
   onShortcut: on("alm:shortcut"),
@@ -22,6 +23,7 @@ contextBridge.exposeInMainWorld("alm", {
   applyUpdate: () => ipcRenderer.send("alm:update-apply"),
   openUpdate: () => ipcRenderer.send("alm:update-open"),
   onUpdateStatus: (cb) => ipcRenderer.on("alm:update-status", (_e, data) => cb(data)),
+  onBootUpdate: (cb) => ipcRenderer.on("alm:boot-update", (_e, data) => cb(data)),
   appVersion: () => ipcRenderer.invoke("alm:app-version"),
   isDev: () => ipcRenderer.invoke("alm:is-dev"),
   devRelease: (bump, notes) => ipcRenderer.send("alm:release", String(bump || "patch"), String(notes || "")),

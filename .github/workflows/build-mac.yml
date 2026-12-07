@@ -1,0 +1,117 @@
+name: build-mac
+
+# Compile le .dmg et le .zip macOS (arm64 + x64) et les ajoute a la Release
+# GitHub creee par le workflow `release` (Windows). Se declenche apres la
+# publication Windows pour ne pas se faire supprimer ses assets, ou a la main.
+#
+# Signature/notarisation : ajoute les secrets CSC_LINK, CSC_KEY_PASSWORD,
+# APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, APPLE_TEAM_ID. Sans eux, le DMG est
+# construit non signe (macOS affichera l'avertissement "developpeur non identifie").
+
+on:
+  workflow_run:
+    workflows: ["release"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "tag de version (ex. v2.1.11) - vide = derniere Release"
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-mac-${{ github.event.workflow_run.head_branch || github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  mac:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: determiner le tag
+        id: tag
+        shell: bash
+        run: |
+          TAG="${{ github.event.inputs.tag }}"
+          if [ -z "$TAG" ]; then TAG="${{ github.event.workflow_run.head_branch }}"; fi
+          if [ -z "$TAG" ]; then TAG="$GITHUB_REF_NAME"; fi
+          case "$TAG" in
+            v*) ;;
+            *) echo "tag invalide: $TAG (relance en précisant un tag vX.Y.Z)"; exit 1 ;;
+          esac
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: recuperer le depot (tag)
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
+          fetch-depth: 0
+
+      - name: node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: dependances
+        run: npm ci
+
+      - name: version = tag
+        shell: bash
+        run: npm version "${{ steps.tag.outputs.version }}" --no-git-tag-version --allow-same-version
+
+      - name: compiler le DMG (arm64 + x64)
+        shell: bash
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          ARGS="--mac --arm64 --x64 --publish never"
+          if [ -n "$CSC_LINK" ]; then
+            echo "signature : oui (certificat fourni)"
+            ARGS="$ARGS -c.mac.notarize=true"
+          else
+            echo "signature : non (DMG non signe, avertissement Gatekeeper attendu)"
+            export CSC_IDENTITY_AUTO_DISCOVERY=false
+          fi
+          npx electron-builder $ARGS
+
+      - name: conserver les fichiers (secours)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: alm-mac-${{ steps.tag.outputs.version }}
+          path: |
+            dist/*.dmg
+            dist/*.zip
+            dist/latest-mac.yml
+          if-no-files-found: ignore
+
+      - name: ajouter les fichiers a la Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --notes "alm $TAG"
+          for f in dist/*.dmg dist/*.zip dist/latest-mac.yml dist/*.blockmap; do
+            if [ -f "$f" ]; then gh release upload "$TAG" "$f" --clobber; fi
+          done
+          echo "Release : https://github.com/${{ github.repository }}/releases/tag/$TAG"
+
+      - name: journal en cas d'echec
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-build-log
+          path: |
+            dist/*.log
+            dist/builder-debug.yml
+          if-no-files-found: ignore

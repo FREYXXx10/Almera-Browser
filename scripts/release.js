@@ -220,10 +220,14 @@ async function publishRelease(version, art) {
     console.log("Release créée (brouillon temporaire) :", tag);
   } else {
     console.log("Release existante :", tag, release.draft ? "(brouillon)" : "(publiée)");
-    // on repart d'une base propre : aucun asset périmé ne doit rester
+    // on ne remplace que nos propres assets Windows : les .dmg/.zip macOS
+    // deja envoyes par build-mac.yml sont conserves.
     for (const asset of release.assets || []) {
-      await apiJson(`${apiBase}/releases/assets/${asset.id}`, { method: "DELETE" });
-      console.log("ancien asset supprimé :", asset.name);
+      const name = asset.name || "";
+      if (/^ALM[- ]Browser.*\.(exe|blockmap)$/i.test(name) || name === "latest.yml") {
+        await apiJson(`${apiBase}/releases/assets/${asset.id}`, { method: "DELETE" });
+        console.log("ancien asset supprimé :", asset.name);
+      }
     }
   }
 
