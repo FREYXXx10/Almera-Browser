@@ -1439,7 +1439,13 @@ let tabCount = 0;
 let exitCleared = false;
 ipcMain.on("alm:tab-count", (e, n) => { if (fromUI(e)) tabCount = Math.max(0, Math.min(999, Number(n) || 0)); });
 
-app.on("before-quit", () => { quitting = true; flushWrites(); });
+app.on("before-quit", () => {
+  quitting = true;
+  flushWrites();
+  // Mise à jour déjà téléchargée : installation silencieuse + relance automatique,
+  // même quand la mise à jour s'installe à la fermeture de l'app.
+  if (!installingUpdate && updateReadyInfo) installSilently();
+});
 
 // Cookies effacés à la fermeture (réglage) : on laisse Chromium terminer avant de quitter.
 app.on("will-quit", (e) => {

@@ -7,6 +7,7 @@
 - Nouveau contrôle **toutes les 2 h** tant que l'app est ouverte.
 - En cas de panne réseau, d'erreur ou de Release incomplète : aucun blocage, aucune fenêtre, l'app démarre normalement et réessaiera plus tard.
 - Les données (comptes, profils, cookies, cache, favoris, listes du bloqueur) ne sont **jamais** touchées.
+- L'installateur NSIS est **toujours silencieux** : aucune fenêtre « installation », même si tu double-cliques l'exe. L'app se relance seule après l'installation.
 - La version **portable** (`ALM Browser x.y.z.exe`) ne se met pas à jour toute seule : seuls les installateurs NSIS le font.
 
 ## publication : deux méthodes
@@ -43,8 +44,8 @@ npm run release -- same
 Le workflow `.github/workflows/release.yml` se déclenche quand un tag `v*` est poussé. Il aligne `package.json` sur le tag, compile et publie avec le `GITHUB_TOKEN` du dépôt.
 
 ```bat
-git tag v2.1.10
-git push origin v2.1.10
+git tag v2.1.11
+git push origin v2.1.11
 ```
 
 Aucun token personnel n'est nécessaire pour cette méthode. Le dépôt doit rester **public** (sinon l'app installée ne peut pas lire les Releases sans embarquer un token, ce qui est interdit).
@@ -53,10 +54,10 @@ Si le code doit rester privé : créer un second dépôt **public** qui ne conti
 
 ## premier test (une seule fois)
 
-1. Installer la version actuelle avec `ALM Browser Setup 2.1.9.exe` (ou plus ancienne).
-2. Publier la version suivante (2.1.10) avec une des deux méthodes ci-dessus.
+1. Installer l'ancienne version (2.1.9 ou antérieure).
+2. Publier la version suivante avec une des deux méthodes ci-dessus.
 3. Lancer ALM Browser installé : la 2.1.9 possède encore l'ancien système, elle affiche donc **une fois** la fenêtre « mise à jour disponible ». Accepter.
-4. À partir de la 2.1.10, refaire le test : installer la 2.1.10, publier la 2.1.11, relancer. L'installation doit se faire sans fenêtre « suivant / installer », sans demande d'administrateur, puis l'app doit revenir sur 2.1.11 avec les données intactes.
+4. À partir de la 2.1.10, refaire le test : installer la version publiée, publier la suivante, relancer. L'installation doit se faire sans aucune fenêtre, sans demande d'administrateur, puis l'app doit revenir sur la nouvelle version avec les données intactes.
 
 Vérifications utiles :
 
