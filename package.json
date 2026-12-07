@@ -1,6 +1,6 @@
 {
   "name": "alm-browser",
-  "version": "2.1.1",
+  "version": "2.1.10",
   "description": "ALM Browser - navigateur Windows personnalisé",
   "main": "main.js",
   "scripts": {
@@ -45,6 +45,7 @@
       "adblock-ghostery.js",
       "youtube-rules.js",
       "accounts.js",
+      "settings-schema.js",
       "index.html",
       "renderer.js",
       "styles.css",
@@ -53,6 +54,8 @@
       "update.html",
       "update.js",
       "update.css",
+      "update-splash.html",
+      "update-splash.js",
       "preload-update.js"
     ],
     "copyright": "ALM",
@@ -62,10 +65,12 @@
       "en-US"
     ],
     "nsis": {
-      "oneClick": false,
+      "oneClick": true,
       "perMachine": false,
-      "allowToChangeInstallationDirectory": true,
+      "allowToChangeInstallationDirectory": false,
+      "runAfterFinish": true,
       "deleteAppDataOnUninstall": false,
+      "differentialPackage": "store-asar",
       "shortcutName": "ALM Browser",
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true
@@ -82,7 +87,8 @@
     "publish": {
       "provider": "github",
       "owner": "FREYXXx10",
-      "repo": "Almera-Browser"
+      "repo": "Almera-Browser",
+      "releaseType": "release"
     }
   },
   "author": "ALM",

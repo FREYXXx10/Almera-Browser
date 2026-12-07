@@ -1,5 +1,5 @@
 try { require("node:module").enableCompileCache(); } catch {} // démarrage plus rapide (cache V8)
-const { app, BrowserWindow, session, Menu, ipcMain, clipboard, shell, nativeTheme, screen } = require("electron");
+const { app, BrowserWindow, session, Menu, ipcMain, clipboard, shell, nativeTheme, screen, dialog, Notification } = require("electron");
 const { autoUpdater } = require("electron-updater");
 const path = require("node:path");
 const fs = require("node:fs");
@@ -7,6 +7,26 @@ const { BLOCKED_DOMAINS } = require("./blocklist");
 const { AdBlockEngine, BUILTIN_COSMETIC } = require("./adblock-engine");
 const { Accounts } = require("./accounts");
 const { YOUTUBE_AD_CSS, YOUTUBE_MAIN_WORLD_JS, isYoutubeHost, isYoutubeAdRequest, NEVER_BLOCK } = require("./youtube-rules");
+const { DEFAULTS: SETTINGS_DEFAULTS, RESTART_KEYS, SECTIONS: SETTINGS_SECTIONS } = require("./settings-schema");
+
+/* ---------- Réglages persistants (settings.json) ----------
+   Chargés AVANT toute création de session : certains flags Chromium ne peuvent plus changer ensuite. */
+const settingsPath = path.join(app.getPath("userData"), "settings.json");
+function sanitizeSetting(key, value) {
+  if (!Object.prototype.hasOwnProperty.call(SETTINGS_DEFAULTS, key)) return undefined;
+  const def = SETTINGS_DEFAULTS[key];
+  if (typeof def === "boolean") return typeof value === "boolean" ? value : def;
+  if (typeof def === "number") { const n = Number(value); return Number.isFinite(n) ? Math.round(n) : def; }
+  if (Array.isArray(def)) return Array.isArray(value) ? value.filter((v) => typeof v === "string").slice(0, 12) : def;
+  if (typeof def === "string") return typeof value === "string" ? value.slice(0, 500) : def;
+  return undefined;
+}
+let settings = { ...SETTINGS_DEFAULTS };
+try {
+  const saved = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
+  for (const k of Object.keys(saved)) { const v = sanitizeSetting(k, saved[k]); if (v !== undefined) settings[k] = v; }
+} catch {}
+function saveSettings() { try { fs.writeFileSync(settingsPath, JSON.stringify(settings)); } catch {} }
 
 /* ---- Mode debug adblock : journalise les requêtes pendant les pubs ----
    Activer : ALM_ADBLOCK_DEBUG=1 (variable d'environnement) ou réglage debug. */
@@ -21,10 +41,15 @@ const LAYER_NETWORK = !/^(0|false|no|off)$/i.test(process.env.ALM_ADBLOCK_LAYER_
 // Rapidité : cache de compilation V8 (démarrage, ligne 1) + accélération GPU par défaut d'Electron.
 // On ne force aucun flag GPU (ne pas casser les machines sans GPU) ; on coupe le travail de fond inutile.
 try {
-  // accélération matérielle ACTIVE (ne pas app.disableHardwareAcceleration, pas de --disable-gpu, pas de --disable-http-cache).
-  app.commandLine.appendSwitch("enable-gpu-rasterization");
-  app.commandLine.appendSwitch("ignore-gpu-blocklist");
-  // cache HTTP + connexions conservés ; pas de disable-http-cache ; pas de clearCache au démarrage.
+  if (settings.hardwareAcceleration === false) app.disableHardwareAcceleration();
+  else {
+    // accélération matérielle ACTIVE (ne pas app.disableHardwareAcceleration, pas de --disable-gpu).
+    app.commandLine.appendSwitch("enable-gpu-rasterization");
+    app.commandLine.appendSwitch("ignore-gpu-blocklist");
+  }
+  // cache HTTP + connexions conservés par défaut ; désactivables depuis les réglages (redémarrage).
+  if (settings.httpCache === false) app.commandLine.appendSwitch("disable-http-cache");
+  if (settings.smoothScroll === false) app.commandLine.appendSwitch("disable-smooth-scrolling");
   // on coupe uniquement le travail de fond inutile, sans couper la connexion des pages.
   app.commandLine.appendSwitch("disable-component-update");
   app.commandLine.appendSwitch("disable-domain-reliability");
@@ -35,7 +60,11 @@ const PART_PRIVATE = "alm-private";
 
 let win = null;
 let uiReady = false;
-let adblockOn = true;
+let startupHold = false;          // fenêtre principale retenue le temps du contrôle de mise à jour au démarrage
+let startupGateTimer = 0;
+let mainWindowReady = false;
+let mainWindowShowPending = false;
+let adblockOn = settings.blockAds !== false; // réglage persistant (settings.json)
 const pendingUrls = [];
 
 app.setAppUserModelId("com.alm.browser");
@@ -156,18 +185,16 @@ function countBlocked(id, kind, info) {
 
 function setupProtection(ses) {
   ses.webRequest.onBeforeRequest({ urls: ["http://*/*", "https://*/*", "ws://*/*", "wss://*/*"] }, (details, callback) => {
-    if (!adblockOn || !adblockEngine.enabled) return callback({});
     let url;
     try { url = new URL(details.url); } catch { return callback({}); }
 
-    // liste blanche prioritaire : ne jamais filtrer ni modifier (connexion Google, statiques, paiement, auth).
-    if (isProtectedUrl(url.toString())) return callback({});
-
+    // Navigation principale : nettoyage des liens et passage HTTPS, même si le blocage des pubs est coupé.
     if (details.resourceType === "mainFrame") {
       let changed = false;
-      if (details.method === "GET" && stripTracking(url)) changed = true;
+      const protectedNav = isProtectedUrl(url.toString());
+      if (!protectedNav && settings.stripTracking && details.method === "GET" && stripTracking(url)) changed = true;
       // Passage automatique en HTTPS (sauf réseau local ou site qui ne le supporte pas).
-      if (url.protocol === "http:" && !isLocalHost(url.hostname) && !httpsFallback.has(url.hostname)) {
+      if (settings.httpsOnly && url.protocol === "http:" && !isLocalHost(url.hostname) && !httpsFallback.has(url.hostname)) {
         url.protocol = "https:";
         recentUpgrades.set(url.hostname, Date.now());
         changed = true;
@@ -176,14 +203,26 @@ function setupProtection(ses) {
       return callback(changed ? { redirectURL: url.toString() } : {});
     }
 
+    // Le reste (publicités, traqueurs, tiers) ne s'applique que si la protection est active.
+    if (!adblockOn || !adblockEngine.enabled) return callback({});
+
+    // liste blanche prioritaire : ne jamais filtrer ni modifier (connexion Google, statiques, paiement, auth).
+    if (isProtectedUrl(url.toString())) return callback({});
+
+    // Mode strict : requêtes tierces bloquées (hors page principale, hôtes protégés et exceptions).
+    if (settings.thirdPartyRequests && details.resourceType !== "mainFrame" && isThirdParty(details) && !NEVER_BLOCK.some((re) => re.test(details.url))) {
+      countBlocked(details.webContentsId, "tracker", "tiers " + details.resourceType + " " + details.url);
+      return callback({ cancel: true });
+    }
+
     // Site désactivé ? on laisse tout passer.
     const pageHost = (details.frameUrl ? hostOfSafe(details.frameUrl) : "") || hostOfSafe(details.referrer || "") || hostOfSafe(details.initiator || "");
     if (pageHost && adblockEngine.isSiteDisabled(pageHost)) return callback({});
 
     // Pings d'audit des liens (<a ping>) et beacons : uniquement du pistage.
     if (details.resourceType === "ping") {
-      countBlocked(details.webContentsId, "tracker");
-      return callback({ cancel: true });
+      if (settings.blockTrackers) { countBlocked(details.webContentsId, "tracker"); return callback({ cancel: true }); }
+      return callback({});
     }
 
     // Véritable moteur de filtrage au niveau REQUÊTES RÉSEAU.
@@ -197,7 +236,7 @@ function setupProtection(ses) {
     }
 
     // Filtres réseau pub YouTube spécifiques (pagead, api/stats/ads, ptracking, get_midroll_, doubleclick, googleads, pubads, imasdk…).
-    if (LAYER_NETWORK && isYoutubeAdRequest(urlStr, url.hostname)) {
+    if (LAYER_NETWORK && settings.youtubeAds && isYoutubeAdRequest(urlStr, url.hostname)) {
       countBlocked(details.webContentsId, "ad", details.resourceType + " " + urlStr);
       return callback({ cancel: true });
     }
@@ -207,6 +246,8 @@ function setupProtection(ses) {
       sourceUrl, pageUrl: sourceUrl, referrer: details.referrer
     }) : { blocked: false };
     if (verdict.blocked) {
+      // Les traqueurs peuvent être laissés passer si l'utilisateur le demande (réglage).
+      if (verdict.kind === "tracker" && !settings.blockTrackers && !isYoutubeAdRequest(urlStr, url.hostname)) return callback({});
       countBlocked(details.webContentsId, verdict.kind === "tracker" ? "tracker" : "ad", details.resourceType + " " + urlStr);
       return callback({ cancel: true });
     }
@@ -223,6 +264,21 @@ function setupProtection(ses) {
 }
 
 function hostOfSafe(u) { try { return new URL(u).hostname.toLowerCase(); } catch { return ""; } }
+
+// Domaine « principal » approximatif (exemple.com, exemple.co.uk) pour distinguer first/third-party.
+function siteKey(host) {
+  const h = String(host || "").toLowerCase().replace(/^www\./, "");
+  const parts = h.split(".");
+  return parts.length <= 2 ? h : parts.slice(-2).join(".");
+}
+// Une requête est tierce si son domaine diffère de celui de la page qui la déclenche.
+function isThirdParty(details) {
+  if (!details) return false;
+  const target = hostOfSafe(details.url);
+  const page = hostOfSafe(details.frameUrl || details.referrer || details.initiator || "");
+  if (!target || !page) return false;
+  return siteKey(target) !== siteKey(page);
+}
 
 /* LISTE BLANCHE PRIORITAIRE : jamais filtrer NI modifier ces domaines (connexion Google, statiques, paiement, auth).
    Prioritaire sur toutes les listes de filtres + script YouTube. */
@@ -249,7 +305,7 @@ function blockAdRedirectFactory(contents) {
     const pageHost = hostOfSafe(contents.getURL());
     if (pageHost && adblockEngine.isSiteDisabled(pageHost)) return;
     if (NEVER_BLOCK.some((re) => re.test(String(url)))) return; // jamais la vidéo
-    if (hostBlocked(host) || isYoutubeAdRequest(url, host)) {
+    if (hostBlocked(host) || (settings.youtubeAds && isYoutubeAdRequest(url, host))) {
       try { e.preventDefault(); } catch {}
       countBlocked(contents.id, "ad", "redirect " + url);
     }
@@ -261,6 +317,7 @@ function blockAdRedirectFactory(contents) {
 
 // Compatibilité YouTube : CSS + scriptlets/nettoyage lecteur en MONDE PRINCIPAL (défensif, idempotent).
 function injectYouTube(contents) {
+  if (!settings.youtubeAds) return;
   if (!adblockOn || !adblockEngine.enabled || contents.isDestroyed()) return;
   let host = ""; try { host = new URL(contents.getURL()).hostname.toLowerCase(); } catch {}
   if (!isYoutubeHost(host)) return; // script YouTube UNIQUEMENT sur youtube.com
@@ -300,10 +357,12 @@ function setupPermissions(ses) {
   const bucket = () => (isPrivateSession(ses) ? permStore.private : permStore.normal);
   ses.setPermissionCheckHandler((_wc, permission, requestingOrigin) => {
     if (AUTO_ALLOW.has(permission)) return true;
+    if (permission === "notifications" && !settings.allowNotifications) return false;
     return bucket()[permKey(requestingOrigin, permission)] === true;
   });
   ses.setPermissionRequestHandler((_wc, permission, callback, details) => {
     if (AUTO_ALLOW.has(permission)) return callback(true);
+    if (permission === "notifications" && !settings.allowNotifications) return callback(false); // refus automatique
     const label = permissionLabel(permission, details);
     let origin = "";
     try { origin = new URL(details.requestingUrl).origin; } catch {}
@@ -351,15 +410,38 @@ function uniquePath(dir, name) {
   return p;
 }
 
+// Extensions à risque : on demande confirmation avant d'enregistrer.
+const RISKY_EXT = /\.(exe|msi|msix|bat|cmd|com|scr|pif|ps1|psm1|vbs|vbe|js|jse|wsf|wsh|hta|jar|lnk|reg|dll|sys|apk|dmg|pkg|deb|rpm)$/i;
+const SAFE_OPEN_EXT = /\.(pdf|txt|md|csv|log|json|xml|html?|png|jpe?g|gif|webp|bmp|svg|mp4|webm|mkv|mp3|wav|ogg|flac|zip|rar|7z)$/i;
+const downloadDir = () => {
+  const d = settings.downloadDir;
+  try { if (d && fs.existsSync(d) && fs.statSync(d).isDirectory()) return d; } catch {}
+  return app.getPath("downloads");
+};
+
 function trackDownload(item, isPrivate) {
   const id = `${Date.now()}-${++dlSeq}`;
-  const filePath = uniquePath(app.getPath("downloads"), item.getFilename());
-  item.setSavePath(filePath); // enregistrement direct, sans boîte de dialogue
-  const entry = { id, name: path.basename(filePath), path: filePath, received: 0, total: item.getTotalBytes(), state: "progressing", private: isPrivate, time: Date.now() };
+  const dir = downloadDir();
+  const ask = settings.askSave === true;
+  const filePath = ask ? "" : uniquePath(dir, item.getFilename());
+  if (!ask) item.setSavePath(filePath); // sinon : boîte de dialogue « enregistrer sous » de Chromium
+  const name = path.basename(filePath || item.getFilename());
+  const entry = { id, name, path: filePath, received: 0, total: item.getTotalBytes(), state: "progressing", private: isPrivate, time: Date.now() };
   downloads.set(id, entry);
   activeItems.set(id, item);
   dlDirty = true;
   scheduleFlush();
+
+  // Fichier à risque : on met en pause et on demande confirmation (réglage sécurité).
+  if (settings.blockDangerous && RISKY_EXT.test(item.getFilename()) && !isPrivate) {
+    try { item.pause(); } catch {}
+    dialog.showMessageBox(win || undefined, {
+      type: "warning", buttons: ["télécharger", "annuler"], defaultId: 1, cancelId: 1, noLink: true,
+      title: "fichier à risque", message: "télécharger « " + item.getFilename() + " » ?",
+      detail: "Ce type de fichier peut exécuter du code sur ton ordinateur. Ne continue que si tu fais confiance à la source."
+    }).then((r) => { try { r.response === 0 ? item.resume() : item.cancel(); } catch {} }).catch(() => { try { item.cancel(); } catch {} });
+  }
+
   item.on("updated", (_e, state) => {
     entry.received = item.getReceivedBytes();
     entry.total = item.getTotalBytes();
@@ -370,11 +452,20 @@ function trackDownload(item, isPrivate) {
   item.once("done", (_e, state) => {
     entry.received = item.getReceivedBytes();
     entry.state = state; // completed | cancelled | interrupted
+    try {
+      const saved = item.getSavePath();
+      if (saved) { entry.path = saved; entry.name = path.basename(saved); }
+    } catch {}
     activeItems.delete(id);
     dlDirty = true;
     scheduleFlush();
-    if (state === "completed" && win && !win.isDestroyed() && !win.isFocused()) win.flashFrame(true);
-    send("alm:status", state === "completed" ? "téléchargé : " + entry.name : "téléchargement " + (state === "cancelled" ? "annulé" : "interrompu") + " : " + entry.name);
+    if (state === "completed") {
+      if (settings.openWhenDone && entry.path && SAFE_OPEN_EXT.test(entry.path)) { try { shell.openPath(entry.path); } catch {} }
+      if (settings.notifyDownload && win && !win.isDestroyed() && !win.isFocused()) win.flashFrame(true);
+      if (settings.notifyDownload) send("alm:status", "téléchargé : " + entry.name);
+    } else {
+      send("alm:status", "téléchargement " + (state === "cancelled" ? "annulé" : "interrompu") + " : " + entry.name);
+    }
   });
 }
 
@@ -442,8 +533,25 @@ function startBounds() {
   return b;
 }
 
+function showMainWindow() {
+  if (!win || win.isDestroyed()) return;
+  if (!mainWindowReady) { mainWindowShowPending = true; return; }
+  mainWindowShowPending = false;
+  if (state.maximized) win.maximize();
+  if (!win.isVisible()) win.show();
+}
+
+function releaseStartupHold() {
+  clearTimeout(startupGateTimer);
+  startupGateTimer = 0;
+  startupHold = false;
+  showMainWindow();
+}
+
 function createWindow() {
-  const light = typeof state.light === "boolean" ? state.light : !nativeTheme.shouldUseDarkColors;
+  const light = settings.theme === "light" ? true : settings.theme === "dark" ? false : (typeof state.light === "boolean" ? state.light : !nativeTheme.shouldUseDarkColors);
+  mainWindowReady = false;
+  mainWindowShowPending = false;
   win = new BrowserWindow({
     ...startBounds(),
     minWidth: 900,
@@ -465,7 +573,10 @@ function createWindow() {
   });
   win.setMenuBarVisibility(false);
   win.loadFile(path.join(__dirname, "index.html")); // chemin correct packagé (app.asar)
-  win.once("ready-to-show", () => { if (state.maximized) win.maximize(); win.show(); });
+  win.once("ready-to-show", () => {
+    mainWindowReady = true;
+    if (mainWindowShowPending || !startupHold) showMainWindow();
+  });
   // mesure temporaire : première page
   console.time("alm:first-page");
   win.webContents.once("did-stop-loading", () => console.timeEnd("alm:first-page"));
@@ -483,7 +594,16 @@ function createWindow() {
   };
   win.on("resize", remember);
   win.on("move", remember);
-  win.on("close", remember);
+  win.on("close", (e) => {
+    remember();
+    if (!quitting && !installingUpdate && settings.confirmClose && tabCount > 1) {
+      const r = dialog.showMessageBoxSync(win, {
+        type: "question", buttons: ["fermer", "annuler"], defaultId: 1, cancelId: 1, noLink: true,
+        message: "fermer " + tabCount + " onglets ?", detail: "la session sera retrouvée au prochain démarrage."
+      });
+      if (r !== 0) e.preventDefault();
+    }
+  });
   win.on("enter-full-screen", () => send("alm:fullscreen-state", true));
   win.on("leave-full-screen", () => send("alm:fullscreen-state", false));
   // Boutons précédent / suivant de la souris (Windows).
@@ -499,6 +619,7 @@ function shortcutFor(input) {
   if (input.type !== "keyDown") return null;
   const ctrl = input.control || input.meta;
   const k = input.key.toLowerCase();
+  if (!settings.devTools && (k === "f12" || (ctrl && input.shift && k === "i"))) return null; // outils désactivés
   if (k === "f5") return input.control ? "reload-hard" : "reload";
   if (k === "f11") return "fullscreen";
   if (k === "f12") return "devtools";
@@ -551,13 +672,14 @@ app.on("web-contents-created", (_event, contents) => {
       webPreferences.sandbox = true;
       webPreferences.webSecurity = true;
       webPreferences.allowRunningInsecureContent = false;
-      webPreferences.spellcheck = true;
+      webPreferences.spellcheck = settings.spellcheck !== false;
     });
     return;
   }
   if (contents.getType() !== "webview") return;
 
   const id = contents.id;
+  try { contents.setBackgroundThrottling(settings.backgroundThrottling !== false); } catch {}
   const priv = () => !contents.isDestroyed() && isPrivateSession(contents.session);
   contents.once("destroyed", () => counts.delete(id));
   // Cosmétique + compatibilité YouTube : masquage emplacements pub + saut pub vidéo, sans casser le lecteur.
@@ -571,7 +693,10 @@ app.on("web-contents-created", (_event, contents) => {
   });
   // Injection monde principal au plus tôt (best-effort) + réapplication SPA. YouTube UNIQUEMENT sur youtube.com.
   contents.on("did-start-navigation", (d) => { if (d.isMainFrame && !d.isSameDocument) injectYouTube(contents); });
-  contents.on("did-navigate", () => injectYouTube(contents));
+  contents.on("did-navigate", (_e, url) => {
+    injectYouTube(contents);
+    if (settings.warnHttp && /^http:/i.test(String(url || ""))) send("alm:status", "connexion non sécurisée (http) : " + hostOfSafe(url));
+  });
   // mesure temporaire + instrumentation connexion Google
   contents.on("did-start-navigation", (d) => { if (d.isMainFrame && !d.isSameDocument && hostOfSafe(d.url) === "accounts.google.com") { try { console.time("alm:accounts-google"); } catch {} } });
   contents.on("did-stop-loading", () => { let h = ""; try { h = new URL(contents.getURL()).hostname; } catch {} if (h === "accounts.google.com") { try { console.timeEnd("alm:accounts-google"); } catch {} } });
@@ -613,7 +738,7 @@ app.on("web-contents-created", (_event, contents) => {
         if (blockedPopup) { countBlocked(contents.id, popupVerdict.kind === "tracker" ? "tracker" : "ad"); return { action: "deny" }; }
       }
     }
-    send("alm:open-tab", { url, background: disposition === "background-tab", private: priv() });
+    send("alm:open-tab", { url, background: disposition === "background-tab" || settings.openLinksBackground !== false, private: priv() });
     return { action: "deny" };
   });
 
@@ -662,15 +787,14 @@ app.on("web-contents-created", (_event, contents) => {
     t.push(
       { label: "précédent", enabled: nav.canGoBack(), click: () => nav.goBack() },
       { label: "suivant", enabled: nav.canGoForward(), click: () => nav.goForward() },
-      { label: "actualiser", click: () => contents.reload() },
-      sep,
-      { label: "inspecter", click: () => contents.inspectElement(p.x, p.y) }
+      { label: "actualiser", click: () => contents.reload() }
     );
+    if (settings.devTools) t.push(sep, { label: "inspecter", click: () => contents.inspectElement(p.x, p.y) });
     Menu.buildFromTemplate(t).popup({ window: win });
   });
 });
 
-ipcMain.on("alm:adblock", (e, on) => { if (!fromUI(e)) return; adblockOn = !!on; adblockEngine.enabled = adblockOn; });
+ipcMain.on("alm:adblock", (e, on) => { if (!fromUI(e)) return; adblockOn = !!on; adblockEngine.enabled = adblockOn; settings.blockAds = !!on; saveSettings(); });
 
 // Désactiver/activer le bloqueur sur un site précis.
 ipcMain.on("alm:adblock-site", (e, host, on) => {
@@ -714,6 +838,123 @@ ipcMain.handle("alm:adblock-state", (e) => {
     customFilters: adblockEngine.getCustomFilters(),
     filterLists
   };
+});
+
+/* ---------- Réglages : application réelle à chaud ---------- */
+const webviewContents = () => require("electron").webContents.getAllWebContents().filter((c) => c.getType() === "webview");
+
+function applyRuntimeSettings() {
+  [session.fromPartition(PART_NORMAL), session.fromPartition(PART_PRIVATE)].forEach((s) => { try { applySessionRuntime(s); } catch {} });
+  webviewContents().forEach((c) => {
+    try { c.setBackgroundThrottling(settings.backgroundThrottling !== false); } catch {}
+    try { c.setSpellCheckerEnabled(settings.spellcheck !== false); } catch {}
+  });
+}
+
+function applySettingChanged(key) {
+  if (key === "blockAds") { adblockOn = settings.blockAds !== false; adblockEngine.enabled = adblockOn; }
+  if (key === "extensionsEnabled") { settings.extensionsEnabled ? loadExtensions() : unloadExtensions(); }
+  applyRuntimeSettings();
+}
+
+ipcMain.handle("alm:settings-get", (e) => (fromUI(e) ? settings : null));
+ipcMain.handle("alm:settings-set", (e, key, value) => {
+  if (!fromUI(e)) return null;
+  const k = String(key || "");
+  const v = sanitizeSetting(k, value);
+  if (v === undefined) return settings;
+  settings[k] = v;
+  saveSettings();
+  applySettingChanged(k);
+  return settings;
+});
+ipcMain.handle("alm:settings-reset", async (e, hard) => {
+  if (!fromUI(e)) return null;
+  settings = { ...SETTINGS_DEFAULTS };
+  saveSettings();
+  adblockOn = settings.blockAds !== false;
+  adblockEngine.enabled = adblockOn;
+  applyRuntimeSettings();
+  if (hard) {
+    const s = session.fromPartition(PART_NORMAL);
+    await Promise.allSettled([s.clearStorageData(), s.clearCache()]);
+    permStore.normal = {}; permStore.private = {};
+    writeJson("permissions.json", {});
+  }
+  return settings;
+});
+ipcMain.on("alm:restart", (e) => { if (!fromUI(e)) return; app.relaunch(); app.exit(0); });
+ipcMain.on("alm:clear-cookies", async (e) => {
+  if (!fromUI(e)) return;
+  try { await session.fromPartition(PART_NORMAL).clearStorageData({ storages: ["cookies"] }); } catch {}
+  send("alm:status", "cookies effacés");
+});
+ipcMain.on("alm:clear-cache", async (e) => {
+  if (!fromUI(e)) return;
+  try { await session.fromPartition(PART_NORMAL).clearCache(); } catch {}
+  send("alm:status", "cache vidé");
+});
+ipcMain.on("alm:notify-test", (e) => {
+  if (!fromUI(e)) return;
+  try {
+    if (!Notification.isSupported()) return send("alm:status", "notifications non prises en charge");
+    new Notification({ title: "ALM Browser", body: "les notifications fonctionnent." }).show();
+  } catch { send("alm:status", "notification impossible"); }
+});
+ipcMain.handle("alm:choose-dir", async (e) => {
+  if (!fromUI(e)) return null;
+  const r = await dialog.showOpenDialog(win || undefined, { properties: ["openDirectory", "createDirectory"], defaultPath: downloadDir() });
+  return r.canceled || !r.filePaths[0] ? null : r.filePaths[0];
+});
+ipcMain.handle("alm:metrics", (e) => {
+  if (!fromUI(e)) return null;
+  const list = app.getAppMetrics().map((p) => ({
+    pid: p.pid, type: p.type, name: p.name || p.serviceName || p.type,
+    cpu: p.cpu ? p.cpu.percentCPUUsage : 0,
+    memKB: p.memory ? p.memory.workingSetSize : 0
+  }));
+  return {
+    processes: list,
+    totalMemKB: list.reduce((n, p) => n + p.memKB, 0),
+    totalCpu: list.reduce((n, p) => n + p.cpu, 0)
+  };
+});
+
+/* Extensions locales (dossier non compressé, manifest.json). */
+async function loadExtensions() {
+  if (!settings.extensionsEnabled) return;
+  const ses = session.fromPartition(PART_NORMAL);
+  for (const dir of readJson("extensions.json", [])) { try { await ses.loadExtension(String(dir), { allowFileAccess: true }); } catch {} }
+}
+async function unloadExtensions() {
+  const ses = session.fromPartition(PART_NORMAL);
+  try { for (const ext of ses.getAllExtensions()) { try { ses.removeExtension(ext.id); } catch {} } } catch {}
+}
+ipcMain.handle("alm:extensions-list", (e) => {
+  if (!fromUI(e)) return [];
+  try { return session.fromPartition(PART_NORMAL).getAllExtensions().map((x) => ({ id: x.id, name: x.name, version: x.version, path: x.path })); } catch { return []; }
+});
+ipcMain.handle("alm:extensions-add", async (e) => {
+  if (!fromUI(e)) return { ok: false, error: "non autorisé" };
+  if (!settings.extensionsEnabled) return { ok: false, error: "extensions désactivées dans les réglages" };
+  const r = await dialog.showOpenDialog(win || undefined, { title: "dossier de l'extension (manifest.json)", properties: ["openDirectory"] });
+  if (r.canceled || !r.filePaths[0]) return { ok: false };
+  const dir = r.filePaths[0];
+  try {
+    const ses = session.fromPartition(PART_NORMAL);
+    const ext = await ses.loadExtension(dir, { allowFileAccess: true });
+    const list = readJson("extensions.json", []);
+    if (!list.includes(dir)) { list.push(dir); writeJson("extensions.json", list); }
+    return { ok: true, extension: { id: ext.id, name: ext.name, version: ext.version } };
+  } catch (err) { return { ok: false, error: String((err && err.message) || err) }; }
+});
+ipcMain.handle("alm:extensions-remove", (e, id) => {
+  if (!fromUI(e)) return false;
+  const ses = session.fromPartition(PART_NORMAL);
+  let removedPath = "";
+  try { const ext = ses.getExtension(String(id)); removedPath = ext && ext.path; ses.removeExtension(String(id)); } catch {}
+  if (removedPath) writeJson("extensions.json", readJson("extensions.json", []).filter((p) => p !== removedPath));
+  return true;
 });
 
 const listCacheName = (name) => "list-" + String(name).replace(/[^a-z0-9]+/gi, "_").toLowerCase() + ".txt";
@@ -779,7 +1020,7 @@ function openFromArgs(argv) {
   urls.forEach((u) => (uiReady ? send("alm:open-tab", { url: u, background: false, private: false }) : pendingUrls.push(u)));
 }
 
-function setupSession(ses, isPrivate) {
+function defaultUserAgent() {
   // User-Agent : Chrome récent, JAMAIS « Electron » ni « ALM »/« alm-browser » (compat YouTube).
   let ua = app.userAgentFallback
     .replace(/\s*Electron\/\S+/i, "")
@@ -788,9 +1029,55 @@ function setupSession(ses, isPrivate) {
     .replace(/\s*ALM\/\S+/i, "")
     .replace(/\s+/g, " ").trim();
   if (!/Chrome\/\d/.test(ua)) ua += " Chrome/131.0.0.0"; // filet : toujours un Chrome récent
-  ses.setUserAgent(ua);
+  return ua;
+}
+
+function proxyConfig() {
+  if (settings.proxyMode === "direct") return { mode: "direct" };
+  if (settings.proxyMode === "manual" && String(settings.proxyRules || "").trim()) {
+    return { mode: "fixed_servers", proxyRules: String(settings.proxyRules).trim(), proxyBypassRules: "<local>" };
+  }
+  return { mode: "system" };
+}
+
+// Applique les réglages qui peuvent changer à chaud (agent, proxy, correcteur).
+function applySessionRuntime(ses) {
+  try { ses.setUserAgent(String(settings.userAgent || "").trim() || defaultUserAgent()); } catch {}
+  try { ses.setSpellCheckerLanguages(settings.languages && settings.languages.length ? settings.languages : ["fr"]); } catch {}
+  try { ses.setProxy(proxyConfig()).catch(() => {}); } catch {}
+}
+
+const headerName = (headers, name) => Object.keys(headers || {}).find((k) => k.toLowerCase() === name);
+function setHeader(headers, name, value) {
+  const k = headerName(headers, name);
+  if (k && k !== name) delete headers[k];
+  headers[name] = value;
+}
+function removeHeader(headers, name) { const k = headerName(headers, name); if (k) delete headers[k]; }
+
+// En-têtes réels : Do Not Track, langue, référent, cookies tiers.
+function setupHeaders(ses) {
+  ses.webRequest.onBeforeSendHeaders({ urls: ["http://*/*", "https://*/*"] }, (details, callback) => {
+    const headers = details.requestHeaders || {};
+    let changed = false;
+    if (settings.dnt) { setHeader(headers, "DNT", "1"); changed = true; }
+    if (settings.acceptLanguage) { setHeader(headers, "Accept-Language", settings.acceptLanguage); changed = true; }
+    if (settings.referrer === "no-referrer") { removeHeader(headers, "Referer"); changed = true; }
+    else if (settings.referrer === "origin") {
+      const k = headerName(headers, "Referer");
+      if (k && isThirdParty(details)) { try { headers[k] = new URL(headers[k]).origin + "/"; changed = true; } catch {} }
+    }
+    if (!settings.thirdPartyCookies && details.resourceType !== "mainFrame" && !isProtectedUrl(details.url) && isThirdParty(details)) {
+      removeHeader(headers, "Cookie"); changed = true;
+    }
+    callback(changed ? { requestHeaders: headers } : {});
+  });
+}
+
+function setupSession(ses, isPrivate) {
+  applySessionRuntime(ses);
   // session/partition : cookies + cache conservés pour la session normale (persist:main) ; privé reste éphémère volontaire.
-  try { ses.setSpellCheckerLanguages(["fr", "en-US"]); } catch {}
+  setupHeaders(ses);
   setupPermissions(ses);
   setupProtection(ses);
   ses.on("will-download", (_event, item) => trackDownload(item, isPrivate));
@@ -810,15 +1097,19 @@ if (gotLock) {
     Menu.setApplicationMenu(null);
     setupSession(session.fromPartition(PART_NORMAL), false);
     setupSession(session.fromPartition(PART_PRIVATE), true); // en mémoire : rien n'est conservé
+    loadExtensions(); // extensions locales installées (si activées)
     // préchargement DNS/TLS vers domaines fréquents (connexion + Google + YouTube), sans bloquer.
     try {
       const s = session.fromPartition(PART_NORMAL);
-      ["https://www.google.com", "https://accounts.google.com", "https://www.gstatic.com", "https://www.googleapis.com",
+      if (settings.preconnect) ["https://www.google.com", "https://accounts.google.com", "https://www.gstatic.com", "https://www.googleapis.com",
        "https://ssl.gstatic.com", "https://fonts.gstatic.com", "https://www.youtube.com", "https://i.ytimg.com", "https://www.googlevideo.com"]
         .forEach((u) => { try { s.preconnect(u); } catch {} });
     } catch {}
+    // Au démarrage, la fenêtre reste invisible au maximum 2,2 s : le temps de savoir
+    // s'il y a une petite mise à jour à installer immédiatement (écran « mise à jour… »).
+    startupHold = !isDev();
     createWindow(); // fenêtre non bloquée : show:false + ready-to-show ; pas de tâche lourde avant
-    setupAutoUpdater(); // mise à jour auto : check 3 s + 4 h, autoDownload:false, autoInstallOnAppQuit
+    setupAutoUpdater(); // mises à jour silencieuses : contrôle au démarrage + toutes les 2 h
     openFromArgs(process.argv.slice(1));
     app.on("activate", () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 
@@ -851,12 +1142,46 @@ ipcMain.handle("alm:account-delete", acc((a, username, password, confirmed) => a
 ipcMain.handle("alm:account-profile", acc((a, username) => a.profile(String(username))));
 ipcMain.handle("alm:password-strength", (e, pw) => { if (!fromUI(e)) return 0; return require("./accounts").passwordStrength(String(pw)); });
 
-/* ---------- Mise à jour automatique (electron-updater, NSIS) ---------- */
+/* ---------- Mise à jour 100 % automatique et silencieuse (electron-updater, NSIS) ----------
+   - autoDownload:true, autoInstallOnAppQuit:true.
+   - Au démarrage : contrôle immédiat. Si une mise à jour arrive vite (petite mise à jour
+     différentielle), on garde la fenêtre principale cachée et on affiche l'écran « mise à jour… ».
+     Elle s'installe sans assistant (quitAndInstall(true, true)) puis l'app se relance.
+   - Si le téléchargement est long (> 20 s), la fenêtre principale s'ouvre : l'utilisateur navigue,
+     la mise à jour s'installe à la fermeture. Un toast discret prévient quand elle est prête.
+   - Nouveau contrôle toutes les 2 h. Erreurs silencieuses : jamais de blocage du démarrage.
+   - HTTPS + vérification sha512 par electron-updater. Aucun token GitHub dans l'exe. */
 let updateWin = null;
+let splashWin = null;
+let updaterReady = false;
+let manualUpdate = false;
+let directUpdateInProgress = false;
+let updateCheckPromise = null;
+let updateReadyInfo = null;
+let lastUpdateStatus = null;
+let lastUpdateEventAt = 0;
+let startupSplash = false;
+let splashTimer = 0;
+let installingUpdate = false;
 const isDev = () => !app.isPackaged || process.env.NODE_ENV === "development" || process.env.ALM_DEV === "1"; // mode développeur
-const UPDATE_CHECK_INTERVAL = 4 * 3600 * 1000; // 4 h
+const UPDATE_CHECK_INTERVAL = 2 * 3600 * 1000; // 2 h
+const UPDATE_STARTUP_GATE = 2200;              // attente max du contrôle avant d'afficher la fenêtre
+const UPDATE_SPLASH_MAX = 20000;               // au-delà, on laisse naviguer (téléchargement en fond)
 
-function sendUpdate(channel, payload) { if (updateWin && !updateWin.isDestroyed()) updateWin.webContents.send(channel, payload); }
+function sendUpdate(channel, payload) {
+  for (const w of [updateWin, splashWin]) {
+    if (w && !w.isDestroyed()) w.webContents.send(channel, payload);
+  }
+}
+
+function emitUpdate(payload) {
+  const p = Object.assign({ current: app.getVersion(), auto: !manualUpdate }, payload);
+  lastUpdateStatus = p;
+  lastUpdateEventAt = Date.now();
+  sendUpdate("alm:update", p);
+  // Silencieux pendant une mise à jour automatique ; le toast n'est envoyé qu'une fois prête.
+  if (!p.auto || p.state === "downloaded") send("alm:update-status", p);
+}
 
 function openUpdateWindow() {
   if (updateWin && !updateWin.isDestroyed()) { updateWin.focus(); return updateWin; }
@@ -868,34 +1193,89 @@ function openUpdateWindow() {
   });
   updateWin.setMenuBarVisibility(false);
   updateWin.loadFile(path.join(__dirname, "update.html"));
-  updateWin.once("ready-to-show", () => updateWin.show());
-  updateWin.on("closed", () => { updateWin = null; });
+  updateWin.once("ready-to-show", () => { if (updateWin && !updateWin.isDestroyed()) updateWin.show(); });
+  updateWin.webContents.once("did-finish-load", () => {
+    if (lastUpdateStatus && updateWin && !updateWin.isDestroyed()) updateWin.webContents.send("alm:update", lastUpdateStatus);
+  });
+  updateWin.on("closed", () => {
+    updateWin = null;
+    directUpdateInProgress = false;
+    manualUpdate = false;
+  });
   updateWin.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   updateWin.webContents.on("will-navigate", (e) => e.preventDefault());
   return updateWin;
 }
 
-function setupAutoUpdater() {
-  if (isDev()) { autoUpdater.logger = console; }
-  // autoDownload:false (on demande l'accord) ; autoInstallOnAppQuit:true (« plus tard » -> installe à la prochaine fermeture).
-  autoUpdater.autoDownload = false;
-  autoUpdater.autoInstallOnAppQuit = true;
-  // HTTPS + vérification hash/signature electron-updater ; ne jamais exécuter un fichier non vérifié ; token GitHub JAMAIS embarqué.
-
-  autoUpdater.on("checking-for-update", () => { sendUpdate("alm:update-status", { state: "checking" }); send("alm:update-status", { state: "checking" }); });
-  autoUpdater.on("update-available", (info) => {
-    const payload = { state: "available", version: info && info.version, notes: releaseNotesText(info && info.releaseNotes), current: app.getVersion() };
-    openUpdateWindow(); sendUpdate("alm:update", payload); send("alm:update-status", payload);
+/* Petit écran de démarrage monochrome, affiché à la place de la fenêtre principale
+   quand une mise à jour est déjà en train de se télécharger très vite. */
+function openSplash() {
+  if (splashWin && !splashWin.isDestroyed()) return splashWin;
+  splashWin = new BrowserWindow({
+    width: 430, height: 240, frame: false, resizable: false, minimizable: false, maximizable: false,
+    closable: false, show: false, skipTaskbar: true, alwaysOnTop: true, title: "mise à jour",
+    backgroundColor: "#000", autoHideMenuBar: true,
+    webPreferences: { preload: path.join(__dirname, "preload-update.js"), contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true }
   });
-  autoUpdater.on("update-not-available", (info) => { sendUpdate("alm:update", { state: "none", version: info && info.version }); send("alm:update-status", { state: "none" }); });
-  autoUpdater.on("download-progress", (p) => { const payload = { state: "downloading", percent: p && p.percent, transferred: p && p.transferred, total: p && p.total, bytesPerSecond: p && p.bytesPerSecond }; sendUpdate("alm:update", payload); send("alm:update-status", payload); });
-  autoUpdater.on("update-downloaded", (info) => { const payload = { state: "downloaded", version: info && info.version, notes: releaseNotesText(info && info.releaseNotes) }; sendUpdate("alm:update", payload); send("alm:update-status", payload); });
-  // erreurs (hors ligne, téléchargement interrompu...) sans bloquer l'app
-  autoUpdater.on("error", (err) => { const msg = String((err && err.message) || err); sendUpdate("alm:update", { state: "error", message: msg }); send("alm:update-status", { state: "error", message: msg }); });
+  splashWin.setMenuBarVisibility(false);
+  splashWin.loadFile(path.join(__dirname, "update-splash.html"));
+  splashWin.once("ready-to-show", () => { if (splashWin && !splashWin.isDestroyed()) splashWin.show(); });
+  splashWin.webContents.once("did-finish-load", () => {
+    if (lastUpdateStatus && splashWin && !splashWin.isDestroyed()) splashWin.webContents.send("alm:update", lastUpdateStatus);
+  });
+  splashWin.on("closed", () => {
+    splashWin = null;
+    if (startupSplash) { startupSplash = false; releaseStartupHold(); }
+  });
+  splashWin.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  splashWin.webContents.on("will-navigate", (e) => e.preventDefault());
+  return splashWin;
+}
 
-  // vérification 3 s après l'ouverture (ne ralentit pas le lancement), puis toutes les 4 h
-  setTimeout(() => checkForUpdates(), 3000);
-  setInterval(() => checkForUpdates(), UPDATE_CHECK_INTERVAL);
+function closeSplash() {
+  clearTimeout(splashTimer);
+  splashTimer = 0;
+  startupSplash = false;
+  if (splashWin && !splashWin.isDestroyed()) splashWin.close();
+  splashWin = null;
+}
+
+function startSplash() {
+  if (startupSplash) return;
+  startupSplash = true;
+  openSplash();
+  clearTimeout(splashTimer);
+  splashTimer = setTimeout(() => {
+    if (!startupSplash) return;
+    // Trop long : on rend la main à l'utilisateur, le téléchargement continue en arrière-plan.
+    closeSplash();
+    releaseStartupHold();
+  }, UPDATE_SPLASH_MAX);
+}
+
+function installSilently() {
+  if (installingUpdate) return;
+  installingUpdate = true;
+  console.log("alm:update: installation silencieuse");
+  try {
+    // (isSilent, isForceRunAfter) : aucun assistant, puis relance automatique de l'app.
+    autoUpdater.quitAndInstall(true, true);
+  } catch (e) {
+    installingUpdate = false;
+    console.warn("alm:update: installation impossible :", String((e && e.message) || e));
+    if (startupSplash) closeSplash();
+    if (startupHold) releaseStartupHold();
+  }
+}
+
+function updateErrorText(err) {
+  const raw = String((err && err.message) || err || "").trim();
+  if (/ENOTFOUND|EAI_AGAIN|ETIMEDOUT|ECONNREFUSED|ECONNRESET|network|net::ERR/i.test(raw)) return "pas de connexion internet — réessaie plus tard";
+  if (/404|not found|cannot find latest|latest\.yml/i.test(raw)) return "mise à jour introuvable : Release publiée et assets complets (latest.yml + .exe) requis — relance « npm run release -- same »";
+  if (/401|403|bad credentials|unauthori[sz]ed/i.test(raw)) return "accès GitHub refusé (dépôt privé ?)";
+  if (/sha512|checksum|signature/i.test(raw)) return "fichier de mise à jour invalide (vérification échouée)";
+  if (/EBUSY|EPERM|EACCES|access is denied/i.test(raw)) return "installation impossible : ferme ALM Browser puis réessaie";
+  return raw || "mise à jour impossible";
 }
 
 function releaseNotesText(notes) {
@@ -905,18 +1285,144 @@ function releaseNotesText(notes) {
   return String(notes);
 }
 
-async function checkForUpdates() {
-  if (isDev()) return; // pas de mise à jour en développement
-  try { await autoUpdater.checkForUpdates(); } catch (e) { send("alm:update-status", { state: "error", message: String((e && e.message) || e) }); }
+function setupAutoUpdater() {
+  if (updaterReady) return;
+  updaterReady = true;
+  autoUpdater.logger = console;
+  if (isDev()) { releaseStartupHold(); return; } // pas de mise à jour en développement
+  autoUpdater.autoDownload = true;
+  autoUpdater.autoInstallOnAppQuit = true;
+  autoUpdater.allowDowngrade = false;
+
+  autoUpdater.on("checking-for-update", () => emitUpdate({ state: "checking" }));
+
+  autoUpdater.on("update-available", (info) => {
+    updateReadyInfo = null;
+    const payload = { state: "available", version: info && info.version, notes: releaseNotesText(info && info.releaseNotes) };
+    if (manualUpdate) openUpdateWindow();
+    else if (startupHold) startSplash(); // petite mise à jour : écran « mise à jour… » au lieu de la fenêtre
+    emitUpdate(payload);
+    console.log("alm:update: disponible", (info && info.version) || "", manualUpdate ? "(manuel)" : "(auto)");
+  });
+
+  autoUpdater.on("update-not-available", (info) => {
+    emitUpdate({ state: "none", version: info && info.version });
+    if (startupHold) releaseStartupHold();
+    if (manualUpdate) { directUpdateInProgress = false; manualUpdate = false; }
+  });
+
+  autoUpdater.on("download-progress", (p) => {
+    emitUpdate({ state: "downloading", percent: p && p.percent, transferred: p && p.transferred, total: p && p.total, bytesPerSecond: p && p.bytesPerSecond });
+  });
+
+  autoUpdater.on("update-downloaded", (info) => {
+    updateReadyInfo = info;
+    const wasManual = manualUpdate;
+    const payload = { state: "downloaded", version: info && info.version, notes: releaseNotesText(info && info.releaseNotes) };
+    if (!wasManual && startupSplash) {
+      // Cas idéal : mise à jour rapide au démarrage -> installation sans aucune fenêtre.
+      clearTimeout(splashTimer);
+      emitUpdate(payload);
+      setTimeout(installSilently, 800);
+      return;
+    }
+    emitUpdate(payload);
+    directUpdateInProgress = false;
+    manualUpdate = false;
+    if (!wasManual) {
+      // Téléchargement long : l'utilisateur navigue, l'installation se fera à la fermeture.
+      console.log("alm:update: prête, installation à la prochaine fermeture");
+    }
+  });
+
+  // Erreurs (hors ligne, téléchargement coupé, Release incomplète…) : silence côté utilisateur.
+  autoUpdater.on("error", (err) => {
+    const msg = updateErrorText(err);
+    const wasManual = manualUpdate;
+    console.warn("alm:update:", msg);
+    emitUpdate({ state: "error", message: msg, auto: !wasManual });
+    if (startupSplash) closeSplash();
+    if (startupHold) releaseStartupHold();
+    if (wasManual) { directUpdateInProgress = false; manualUpdate = false; }
+  });
+
+  autoUpdater.on("update-cancelled", () => {
+    if (startupSplash) closeSplash();
+    if (startupHold) releaseStartupHold();
+    directUpdateInProgress = false;
+    manualUpdate = false;
+  });
+
+  // Contrôle immédiat (fenêtre encore cachée), puis toutes les 2 h tant que l'app est ouverte.
+  startupHold = true;
+  clearTimeout(startupGateTimer);
+  startupGateTimer = setTimeout(() => {
+    if (startupSplash) return; // l'écran de mise à jour gère sa propre limite
+    releaseStartupHold();
+  }, UPDATE_STARTUP_GATE);
+  setTimeout(() => { checkForUpdates(); }, 150);
+  setInterval(() => { checkForUpdates(); }, UPDATE_CHECK_INTERVAL);
+}
+
+function checkForUpdates() {
+  if (isDev()) return Promise.resolve(null); // pas de mise à jour en développement
+  if (updateCheckPromise) return updateCheckPromise; // jamais deux contrôles en parallèle
+  updateCheckPromise = autoUpdater.checkForUpdates()
+    .catch((e) => { console.warn("alm:update: contrôle impossible :", updateErrorText(e)); return null; })
+    .finally(() => { updateCheckPromise = null; });
+  return updateCheckPromise;
+}
+
+/* Recherche MANUELLE (réglages → rechercher une mise à jour) : ouvre la fenêtre de contrôle.
+   Le téléchargement reste automatique ; l'installation attend le clic « redémarrer et installer ». */
+async function applyUpdateNow() {
+  if (isDev()) { send("alm:update-status", { state: "error", message: "mise à jour désactivée en développement", auto: false }); return; }
+  if (directUpdateInProgress) { manualUpdate = true; openUpdateWindow(); return; }
+  manualUpdate = true;
+  directUpdateInProgress = true;
+
+  if (updateReadyInfo) {
+    lastUpdateStatus = { state: "downloaded", version: updateReadyInfo.version, notes: releaseNotesText(updateReadyInfo.releaseNotes), current: app.getVersion(), auto: false };
+    openUpdateWindow();
+    send("alm:update-status", lastUpdateStatus);
+    directUpdateInProgress = false;
+    return;
+  }
+
+  lastUpdateStatus = { state: "checking", current: app.getVersion(), auto: false };
+  openUpdateWindow();
+  sendUpdate("alm:update", lastUpdateStatus);
+  send("alm:update-status", lastUpdateStatus);
+
+  try { await checkForUpdates(); } catch { /* géré par l'événement error */ }
+
+  // Filet de sécurité : si le serveur ne répond jamais, on ne laisse pas la fenêtre bloquée.
+  setTimeout(() => {
+    if (!directUpdateInProgress) return;
+    if (lastUpdateStatus && lastUpdateStatus.state !== "checking") return;
+    directUpdateInProgress = false;
+    manualUpdate = false;
+    emitUpdate({ state: "error", message: "aucune réponse du serveur de mise à jour", auto: false });
+  }, 60000);
 }
 
 /* IPC mise à jour */
-const fromUpdate = (e) => updateWin && !updateWin.isDestroyed() && e.sender === updateWin.webContents;
+const fromUpdate = (e) => [updateWin, splashWin].some((w) => w && !w.isDestroyed() && e.sender === w.webContents);
 ipcMain.on("alm:update-check", (e) => { if (fromUI(e) || fromUpdate(e)) checkForUpdates(); });
+ipcMain.on("alm:update-apply", (e) => { if (fromUI(e) || fromUpdate(e)) applyUpdateNow(); });
 ipcMain.on("alm:update-download", (e) => { if (fromUpdate(e) || fromUI(e)) autoUpdater.downloadUpdate().catch(() => {}); });
-ipcMain.on("alm:update-install", (e) => { if (fromUpdate(e) || fromUI(e)) { try { autoUpdater.quitAndInstall(false, true); } catch {} } });
-ipcMain.on("alm:update-later", (e) => { if (fromUpdate(e)) updateWin.close(); }); // « plus tard » : autoInstallOnAppQuit
-ipcMain.on("alm:update-open", (e) => { if (fromUI(e)) openUpdateWindow(); });
+ipcMain.on("alm:update-install", (e) => { if (fromUpdate(e) || fromUI(e)) installSilently(); });
+ipcMain.on("alm:update-later", (e) => {
+  if (!fromUpdate(e)) return;
+  directUpdateInProgress = false;
+  manualUpdate = false;
+  if (updateWin && !updateWin.isDestroyed()) updateWin.close(); // autoInstallOnAppQuit s'en charge à la fermeture
+});
+ipcMain.on("alm:update-open", (e) => {
+  if (!fromUI(e)) return;
+  manualUpdate = true;
+  openUpdateWindow(); // la fenêtre reçoit le dernier état connu
+});
 ipcMain.handle("alm:app-version", (e) => { if (fromUI(e) || fromUpdate(e)) return app.getVersion(); return null; });
 
 /* Mode développeur : publier une mise à jour — UNIQUEMENT hors version distribuée. Token GH_TOKEN en env, jamais embarqué. */
@@ -928,7 +1434,20 @@ ipcMain.on("alm:release", (e, bump, notes) => {
   try { spawn(process.platform === "win32" ? "npm.cmd" : "npm", args, { cwd: app.getAppPath(), env: process.env, stdio: "inherit", shell: true }).unref(); } catch {}
 });
 
-app.on("before-quit", flushWrites);
+let quitting = false;
+let tabCount = 0;
+let exitCleared = false;
+ipcMain.on("alm:tab-count", (e, n) => { if (fromUI(e)) tabCount = Math.max(0, Math.min(999, Number(n) || 0)); });
+
+app.on("before-quit", () => { quitting = true; flushWrites(); });
+
+// Cookies effacés à la fermeture (réglage) : on laisse Chromium terminer avant de quitter.
+app.on("will-quit", (e) => {
+  if (exitCleared || !settings.clearCookiesOnExit) return;
+  e.preventDefault();
+  exitCleared = true;
+  session.fromPartition(PART_NORMAL).clearStorageData({ storages: ["cookies"] }).catch(() => {}).finally(() => app.quit());
+});
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
 });

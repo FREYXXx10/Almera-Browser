@@ -3,7 +3,7 @@ const { contextBridge, ipcRenderer } = require("electron");
 const on = (channel) => (cb) => ipcRenderer.on(channel, (_e, data) => cb(data));
 
 contextBridge.exposeInMainWorld("alm", {
-  version: "2.1.0",
+  version: "2.1.10",
   onOpenTab: on("alm:open-tab"),
   onSearch: on("alm:search"),
   onShortcut: on("alm:shortcut"),
@@ -19,6 +19,7 @@ contextBridge.exposeInMainWorld("alm", {
   clearPrivate: () => ipcRenderer.send("alm:clear-private"),
   // Mise à jour automatique
   checkUpdate: () => ipcRenderer.send("alm:update-check"),
+  applyUpdate: () => ipcRenderer.send("alm:update-apply"),
   openUpdate: () => ipcRenderer.send("alm:update-open"),
   onUpdateStatus: (cb) => ipcRenderer.on("alm:update-status", (_e, data) => cb(data)),
   appVersion: () => ipcRenderer.invoke("alm:app-version"),
@@ -35,6 +36,22 @@ contextBridge.exposeInMainWorld("alm", {
   setTheme: (light) => ipcRenderer.send("alm:theme", !!light),
   setFullscreen: (on) => ipcRenderer.send("alm:fullscreen", !!on),
   ready: () => ipcRenderer.send("alm:ready"),
+  // Réglages (source de vérité : processus principal, fichier userData/settings.json)
+  getSettings: () => ipcRenderer.invoke("alm:settings-get"),
+  setSetting: (key, value) => ipcRenderer.invoke("alm:settings-set", String(key), value),
+  resetSettings: (hard) => ipcRenderer.invoke("alm:settings-reset", !!hard),
+  restart: () => ipcRenderer.send("alm:restart"),
+  chooseDir: () => ipcRenderer.invoke("alm:choose-dir"),
+  clearCookies: () => ipcRenderer.send("alm:clear-cookies"),
+  clearCache: () => ipcRenderer.send("alm:clear-cache"),
+  notifyTest: () => ipcRenderer.send("alm:notify-test"),
+  metrics: () => ipcRenderer.invoke("alm:metrics"),
+  setTabCount: (n) => ipcRenderer.send("alm:tab-count", Number(n) || 0),
+  extensions: {
+    list: () => ipcRenderer.invoke("alm:extensions-list"),
+    add: () => ipcRenderer.invoke("alm:extensions-add"),
+    remove: (id) => ipcRenderer.invoke("alm:extensions-remove", String(id))
+  },
   // Comptes & profils (LOT 5) — fonctions précises uniquement via contextBridge
   accounts: {
     create: (username, password, displayName) => ipcRenderer.invoke("alm:account-create", String(username), String(password), displayName == null ? "" : String(displayName)),

@@ -57,6 +57,7 @@
     <button class="ib" id="bookmarksBtn" title="Favoris"><svg class="i"><use href="#i-list"/></svg></button>
     <button class="ib" id="historyBtn" title="Historique"><svg class="i"><use href="#i-clock"/></svg></button>
     <button class="ib" id="settingsBtn" title="Réglages"><svg class="i"><use href="#i-sliders"/></svg></button>
+    <button class="ib" id="menuBtn" title="Réglages" aria-label="Réglages" aria-haspopup="dialog"><span class="i-dots" aria-hidden="true">⋮</span></button>
     <button class="ib" id="themeBtn" title="Changer de thème"><svg class="i"><use href="#i-theme"/></svg></button>
   </nav>
   <div id="loadbar"></div>
@@ -114,6 +115,8 @@
 
   <div id="suggest" class="suggest hidden"></div>
   <div id="status" class="status hidden"></div>
+  <div id="updateToast" class="update-toast hidden" role="status" aria-live="polite"></div>
+  <script src="settings-schema.js"></script>
   <script src="renderer.js"></script>
 </body>
 </html>

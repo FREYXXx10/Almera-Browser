@@ -5,3 +5,13 @@
 .update-actions .btn { width: auto; padding: 0 18px; }
 .update .dl-bar { width: 80%; margin-top: 6px; }
 .update #uVer { margin: 0; }
+
+/* écran de mise à jour au démarrage : compact, déplaçable, sans bouton */
+.splash { -webkit-app-region: drag; }
+.splash .center { height: 100%; justify-content: center; gap: 8px; padding: 0 26px; }
+.splash h1 { font-size: 26px; }
+.splash p { font-size: 13px; }
+.splash .dl-bar { width: 76%; margin-top: 12px; }
+.splash #sFill { transform: scaleX(0); }
+.splash .tagline { margin: 0; font-size: 11.5px; }
+

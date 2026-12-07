@@ -7,7 +7,7 @@ Navigateur Windows (Electron/Chromium), design alm : noir/blanc, gras, minuscule
 npm install
 npm start
 ```
-Installateur : `npm run dist` (dans `release/`).
+Installateur : `npm run dist` (dans `dist/`). Mise à jour automatique : voir `MISE-A-JOUR.md`.
 
 ## Intégré
 - Bloqueur de pubs et traqueurs (liste dans `blocklist.js`), HTTPS automatique (repli en HTTP si le site ne le gère pas), suppression des paramètres de suivi (utm_*, fbclid, gclid…), compteur par page et total
@@ -19,6 +19,7 @@ Installateur : `npm run dist` (dans `release/`).
 - Accueil : carte « continuer avec ces onglets » (dernières pages visitées, masquable dans les réglages)
 - Favoris, historique avec recherche, menu clic droit (correcteur orthographique, copier l'image…), zoom retenu par site, DevTools (F12)
 - Fenêtre : taille et position mémorisées, instance unique
+- Mise à jour silencieuse : téléchargement en arrière-plan, installation sans assistant au démarrage ou à la fermeture, relance automatique (voir `MISE-A-JOUR.md`)
 
 ## Raccourcis
 Ctrl+T / W / Maj+T / L / K / R (Maj : sans cache) / F / P / D / H / J, Ctrl+1…9, Ctrl+Tab / PageUp / PageDown,

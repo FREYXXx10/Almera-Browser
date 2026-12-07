@@ -35,9 +35,63 @@ const store = (() => {
     set(key, value) {
       cache.set(key, value);
       if (!timers.has(key)) timers.set(key, setTimeout(() => flush(key), 300));
+    },
+    setNow(key, value) {
+      cache.set(key, value);
+      clearTimeout(timers.get(key));
+      timers.delete(key);
+      try { localStorage.setItem(key, JSON.stringify(value)); } catch {}
     }
   };
 })();
+
+/* ---------- Réglages (schéma partagé settings-schema.js) ---------- */
+const SCHEMA = (typeof window !== "undefined" && window.ALM_SETTINGS) || { DEFAULTS: {}, SECTIONS: [], RESTART_KEYS: [] };
+const SETTINGS_CACHE_KEY = "alm-settings";
+let appSettings = Object.assign({}, SCHEMA.DEFAULTS);
+try {
+  const cached = JSON.parse(localStorage.getItem(SETTINGS_CACHE_KEY) || "{}");
+  if (cached && typeof cached === "object") appSettings = Object.assign(appSettings, cached);
+} catch {}
+const setting = (key) => appSettings[key];
+const saveSettingsCache = () => { try { localStorage.setItem(SETTINGS_CACHE_KEY, JSON.stringify(appSettings)); } catch {} };
+
+// Applique immédiatement les réglages visibles (le processus principal applique le reste).
+function applyUISettings() {
+  if (typeof light !== "undefined") {
+    light = appSettings.theme === "system" ? prefersLight() : appSettings.theme === "light";
+    applyTheme();
+  }
+  const body = document.body;
+  body.classList.toggle("no-motion", appSettings.animations === false || appSettings.reduceMotion === true);
+  body.classList.toggle("compact", !!appSettings.compact);
+  body.classList.toggle("contrast", !!appSettings.highContrast);
+  body.classList.toggle("no-focus-ring", appSettings.focusRing === false);
+  if (appSettings.engine) store.set("alm-engine", appSettings.engine);
+  if (appSettings.providerDefault) store.set(SEARCH_PROVIDER_DEFAULT_KEY, appSettings.providerDefault);
+  syncPlaceholder();
+  if (!homePage.classList.contains("hidden")) renderHome();
+}
+
+async function setSettingValue(key, value) {
+  appSettings[key] = value;
+  saveSettingsCache();
+  applyUISettings();
+  if (!window.alm || !window.alm.setSetting) return;
+  try {
+    const saved = await window.alm.setSetting(key, value);
+    if (saved && typeof saved === "object") { appSettings = Object.assign({}, SCHEMA.DEFAULTS, saved); saveSettingsCache(); applyUISettings(); }
+  } catch {}
+}
+
+const settingsAllowPopups = () => appSettings.allowPopups === true;
+// Page d'accueil personnalisée : vide = accueil interne (alm://home).
+function homeTarget() {
+  const h = String(appSettings.homepage || "").trim();
+  if (!h) return HOME;
+  if (/^(https?:\/\/|file:\/\/)/i.test(h)) return h;
+  return "https://" + h;
+}
 
 let tabs = [];
 let activeId = null;
@@ -171,6 +225,16 @@ function setStatus(text, ms = 0) {
   if (text && ms) statusTimer = setTimeout(() => setStatus(""), ms);
 }
 
+let updateToastTimer = 0;
+function showUpdateToast(text, ms = 8000) {
+  const el = $("updateToast");
+  if (!el) return;
+  clearTimeout(updateToastTimer);
+  el.textContent = text || "";
+  el.classList.toggle("hidden", !text);
+  if (text && ms) updateToastTimer = setTimeout(() => el.classList.add("hidden"), ms);
+}
+
 const ERRORS = {
   "-105": ["adresse introuvable", "ce site n’existe pas, ou tu n’as plus de connexion."],
   "-106": ["pas de connexion", "vérifie ton réseau : la page se rechargera toute seule au retour d’internet."],
@@ -210,7 +274,7 @@ function createView(tab, url) {
   const view = document.createElement("webview");
   view.className = "browser-view hidden";
   view.setAttribute("partition", tab.private ? "alm-private" : "persist:main");
-  view.setAttribute("allowpopups", ""); // sans cet attribut, target="_blank" / window.open ne font rien ; le processus principal route tout vers un onglet
+  if (settingsAllowPopups()) view.setAttribute("allowpopups", ""); // réglage : fenêtres pop-up
   view.setAttribute("src", url);
   const refresh = () => { if (activeId === tab.id) syncToolbar(); };
 
@@ -429,6 +493,7 @@ function renderTabsNow() {
     if (a && a.el) a.el.scrollIntoView({ inline: "nearest", block: "nearest" });
   }
   saveSession();
+  if (window.alm && window.alm.setTabCount) window.alm.setTabCount(tabs.length);
 }
 
 // Animation de fermeture sans toucher au rendu des onglets : on anime une copie « fantôme ».
@@ -493,10 +558,17 @@ function navigate(input) {
   const tab = activeTab();
   if (!tab || !input) return;
   address.blur();
-  const url = normalize(input);
+  const resolved = resolve(input);
+  const url = resolved.url;
   if (!url) { // « Mon moteur » sans moteur propre connecté : on n'appelle jamais Google/Bing en secours.
     setStatus("mon moteur : aucun résultat (moteur propre non connecté)", 2500);
     closeFind();
+    return;
+  }
+  // Réglage : ouvrir les recherches dans un nouvel onglet.
+  if (setting("openSearchNewTab") && /^rechercher/i.test(resolved.label || "") && tab.view) {
+    closeFind();
+    makeTab(url, tab.private);
     return;
   }
   closeFind();
@@ -510,15 +582,15 @@ function navigate(input) {
 }
 
 // Mise en veille des onglets inactifs : supprime leur page (RAM/CPU), recharge au clic.
-const sleepMs = () => store.get("alm-sleep", 5) * 60 * 1000; // 0 = jamais ; défaut 5 min
-setInterval(() => {
+const sleepMs = () => (Number(setting("sleepMinutes")) || 0) * 60 * 1000;
+function sleepInactiveNow(force) {
   const limit = sleepMs();
-  if (!limit) return;
-  if (document.hidden) return; // pas de rendu/travail quand l'app est cachée
+  if (!limit && !force) return 0;
   const now = Date.now();
-  let changed = false;
+  let changed = 0;
   tabs.forEach((t) => {
-    if (t.id === activeId || !t.view || t.loading || now - t.last < limit) return;
+    if (t.id === activeId || !t.view || t.loading) return;
+    if (!force && now - t.last < limit) return;
     let audible = false;
     try { audible = t.view.isCurrentlyAudible(); } catch {}
     if (audible) return;
@@ -528,9 +600,14 @@ setInterval(() => {
     t.wcId = null;
     t.audible = false;
     t.sleeping = true;
-    changed = true;
+    changed++;
   });
   if (changed) renderTabs();
+  return changed;
+}
+setInterval(() => {
+  if (document.hidden) return; // pas de rendu/travail quand l'app est cachée
+  sleepInactiveNow(false);
 }, 60000);
 
 /* ---------- Session : on retrouve ses onglets (les onglets en veille ne chargent rien) ---------- */
@@ -544,6 +621,7 @@ function saveSession() {
 }
 
 function restoreSession() {
+  if (setting("startup") !== "restore") return false; // réglage « page d'accueil »
   if (!store.get("alm-restore", true)) return false;
   const s = store.get("alm-session", null);
   const saved = s && Array.isArray(s.tabs) ? s.tabs.filter((t) => t && /^(https?|file):/i.test(t.url)).slice(0, 40) : [];
@@ -629,6 +707,8 @@ function updateBadge() {
 function renderHome() {
   const chips = $("chips");
   chips.textContent = "";
+  chips.classList.toggle("hidden", setting("showChips") === false);
+  if (setting("showChips") === false) { renderContinue(); renderStats(); syncProviderToggle(); return; }
   const quick = [["google", "https://www.google.com"], ["youtube", "https://www.youtube.com"], ["wikipédia", "https://www.wikipedia.org"]];
   const marks = store.get("alm-bookmarks", []).slice(-6).reverse().map((b) => [b.title || b.url, b.url]);
   [...quick, ...marks].forEach(([label, url]) => {
@@ -666,7 +746,7 @@ function renderContinue() {
     seen.add(e.url); seen.add(key);
     items.push(e);
   }
-  const hidden = store.get("alm-hide-continue", false) || (t && t.private) || !items.length;
+  const hidden = setting("showContinue") === false || store.get("alm-hide-continue", false) || (t && t.private) || !items.length;
   box.classList.toggle("hidden", !!hidden);
   if (hidden) return;
   const list = $("contList");
@@ -704,6 +784,7 @@ $("contMore").onclick = () => openPanel("history");
 
 function renderStats() {
   const t = activeTab();
+  if (setting("showStats") === false) { $("homeStats").textContent = ""; return; }
   $("homeStats").textContent = t && t.private
     ? "navigation privée · historique, cookies et cache effacés à la fermeture"
     : totalBlocked + " pubs et traqueurs bloqués" + (adblockOn ? "" : " · protection désactivée");
@@ -862,6 +943,7 @@ function renderPanelNow() {
   const searchable = panelKind === "history" || panelKind === "bookmarks";
   $("panelClear").classList.toggle("hidden", panelKind === "shield" || panelKind === "settings");
   $("panelSearch").classList.toggle("hidden", !searchable);
+  $("panel").classList.toggle("settings-mode", panelKind === "settings");
   if (panelKind === "shield") { $("panelTitle").textContent = "protection"; return renderShield(list); }
   if (panelKind === "downloads") { $("panelTitle").textContent = "téléchargements"; return renderDownloads(list); }
   if (panelKind === "settings") { $("panelTitle").textContent = "réglages"; return renderSettings(list); }
@@ -921,6 +1003,8 @@ function openPanel(kind) {
 function closePanel() {
   panelKind = null;
   $("panel").classList.add("hidden");
+  $("panel").classList.remove("settings-mode");
+  clearInterval(metricsTimer);
   resetClearConfirm();
   focusPage();
 }
@@ -1061,10 +1145,275 @@ function renderChoice(box, title, key, options, fallback) {
   box.appendChild(row);
 }
 
-function renderSettings(list) {
+/* ---------- Réglages : centre de contrôle ---------- */
+let settingsSection = SCHEMA.SECTIONS[0] ? SCHEMA.SECTIONS[0].id : "general";
+let settingsQuery = "";
+let metricsTimer = 0;
+
+function fmtMem(kb) {
+  const mo = kb / 1024;
+  return mo >= 1024 ? (mo / 1024).toFixed(2) + " Go" : Math.round(mo) + " Mo";
+}
+
+function settingsAction(name, btn) {
+  const flash = (txt) => {
+    if (!btn) return;
+    const old = btn.dataset.label || btn.textContent;
+    btn.dataset.label = old;
+    btn.textContent = txt;
+    setTimeout(() => { if (btn.isConnected) btn.textContent = old; }, 1600);
+  };
+  switch (name) {
+    case "clearCookies": window.alm && window.alm.clearCookies(); flash("effacés ✓"); break;
+    case "resetPermissions": window.alm && window.alm.resetPermissions(); flash("réinitialisées ✓"); break;
+    case "testNotification": window.alm && window.alm.notifyTest(); flash("envoyée ✓"); break;
+    case "clearCache": window.alm && window.alm.clearCache(); flash("vidé ✓"); break;
+    case "sleepTabs": { const n = sleepInactiveNow(true); setStatus(n + (n > 1 ? " onglets" : " onglet") + " en veille", 2500); flash("fait ✓"); break; }
+    case "restart": window.alm && window.alm.restart(); break;
+    case "addExtension":
+      if (!window.alm || !window.alm.extensions) return;
+      window.alm.extensions.add().then((r) => {
+        if (r && r.ok) { setStatus("extension chargée : " + ((r.extension && r.extension.name) || ""), 4000); renderPanel(); }
+        else if (r && r.error) setStatus("extension impossible : " + r.error, 6000);
+      }).catch(() => {});
+      break;
+    case "resetSettings":
+      if (!confirm("réinitialiser tous les réglages ? (favoris et historique conservés)")) return;
+      window.alm && window.alm.resetSettings(false).then((s) => { if (s) { appSettings = Object.assign({}, SCHEMA.DEFAULTS, s); saveSettingsCache(); applyUISettings(); renderPanel(); } });
+      break;
+    case "resetAll":
+      if (!confirm("tout réinitialiser : réglages, cookies, cache et autorisations ? (favoris et historique conservés)")) return;
+      window.alm && window.alm.resetSettings(true).then((s) => { if (s) { appSettings = Object.assign({}, SCHEMA.DEFAULTS, s); saveSettingsCache(); applyUISettings(); renderPanel(); } });
+      break;
+  }
+}
+
+function makeSettingRow(item, sectionLabel) {
+  const row = document.createElement("div");
+  row.className = "set-row";
+  row.dataset.text = (sectionLabel + " " + (item.label || "") + " " + (item.hint || "")).toLowerCase();
+
+  const info = document.createElement("div");
+  info.className = "set-info";
+  const title = document.createElement("b");
+  title.textContent = item.label || "";
+  info.appendChild(title);
+  if (item.hint) {
+    const hint = document.createElement("small");
+    hint.textContent = item.hint;
+    info.appendChild(hint);
+  }
+  if (item.restart) {
+    const tag = document.createElement("span");
+    tag.className = "set-tag";
+    tag.textContent = "redémarrage";
+    info.appendChild(tag);
+  }
+  row.appendChild(info);
+
+  const key = item.key;
+  const value = key ? appSettings[key] : undefined;
+
+  if (item.type === "toggle" && key) {
+    const sw = document.createElement("button");
+    sw.type = "button";
+    sw.className = "switch" + (value ? " on" : "");
+    sw.setAttribute("role", "switch");
+    sw.setAttribute("aria-checked", String(!!value));
+    sw.setAttribute("aria-label", item.label || key);
+    sw.onclick = () => {
+      const next = !sw.classList.contains("on");
+      sw.classList.toggle("on", next);
+      sw.setAttribute("aria-checked", String(next));
+      if (key === "blockAds") {
+        adblockOn = next;
+        store.set("alm-adblock", next);
+        window.alm && window.alm.setAdblock(next);
+        updateBadge();
+        if (!homePage.classList.contains("hidden")) renderStats();
+      }
+      setSettingValue(key, next);
+      if (item.restart) setStatus("redémarrage requis pour appliquer ce réglage", 3500);
+    };
+    row.appendChild(sw);
+  } else if (item.type === "select" && key) {
+    const sel = document.createElement("select");
+    sel.className = "set-select";
+    sel.setAttribute("aria-label", item.label || key);
+    (item.options || []).forEach(([label, v]) => {
+      const o = document.createElement("option");
+      o.value = String(v);
+      o.textContent = label;
+      sel.appendChild(o);
+    });
+    sel.value = String(value);
+    sel.onchange = () => {
+      const numeric = typeof SCHEMA.DEFAULTS[key] === "number";
+      const v = numeric ? Number(sel.value) : sel.value;
+      setSettingValue(key, numeric && !Number.isFinite(v) ? value : v);
+      if (key === "proxyMode") renderPanel();
+      if (key === "providerDefault") setSearchProvider(v);
+      if (item.restart) setStatus("redémarrage requis pour appliquer ce réglage", 3500);
+    };
+    row.appendChild(sel);
+  } else if (item.type === "slider" && key) {
+    const wrap = document.createElement("div");
+    wrap.className = "set-field slider";
+    const range = document.createElement("input");
+    range.type = "range";
+    range.className = "set-range";
+    range.min = String(item.min);
+    range.max = String(item.max);
+    range.step = String(item.step || 1);
+    range.value = String(value);
+    range.setAttribute("aria-label", item.label || key);
+    const out = document.createElement("output");
+    const paint = () => { out.textContent = range.value + (item.unit || ""); };
+    paint();
+    range.oninput = paint;
+    range.onchange = () => setSettingValue(key, Number(range.value));
+    wrap.append(range, out);
+    row.appendChild(wrap);
+  } else if ((item.type === "text" || item.type === "path") && key) {
+    const wrap = document.createElement("div");
+    wrap.className = "set-field";
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "set-input";
+    input.value = value || "";
+    input.placeholder = item.placeholder || "";
+    input.spellcheck = false;
+    input.autocomplete = "off";
+    input.setAttribute("aria-label", item.label || key);
+    if (item.type === "path") input.readOnly = true;
+    input.onchange = () => setSettingValue(key, String(input.value).trim());
+    wrap.appendChild(input);
+    if (item.type === "path") {
+      const browse = document.createElement("button");
+      browse.type = "button";
+      browse.className = "btn ghost set-mini";
+      browse.textContent = "parcourir";
+      browse.onclick = () => {
+        if (!window.alm || !window.alm.chooseDir) return;
+        window.alm.chooseDir().then((dir) => { if (dir) { input.value = dir; setSettingValue(key, dir); } }).catch(() => {});
+      };
+      wrap.appendChild(browse);
+    }
+    row.appendChild(wrap);
+  } else if (item.type === "engine") {
+    const sel = document.createElement("select");
+    sel.className = "set-select";
+    sel.setAttribute("aria-label", "moteur utilisé");
+    allEngines().forEach((eng) => {
+      const o = document.createElement("option");
+      o.value = eng.id;
+      o.textContent = eng.name;
+      sel.appendChild(o);
+    });
+    sel.value = currentEngine().id;
+    sel.onchange = () => {
+      store.set("alm-engine", sel.value);
+      syncPlaceholder();
+      setSettingValue("engine", sel.value);
+    };
+    row.appendChild(sel);
+  } else if (item.type === "langs" && key) {
+    const opts = item.options || [];
+    const sel = document.createElement("select");
+    sel.className = "set-select";
+    const current = JSON.stringify(value || []);
+    opts.forEach(([label, v], i) => {
+      const o = document.createElement("option");
+      o.value = String(i);
+      o.textContent = label;
+      if (JSON.stringify(v) === current) o.selected = true;
+      sel.appendChild(o);
+    });
+    sel.onchange = () => setSettingValue(key, opts[Number(sel.value)] ? opts[Number(sel.value)][1] : value);
+    row.appendChild(sel);
+  } else if (item.type === "action") {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "btn ghost set-mini";
+    b.textContent = "exécuter";
+    b.onclick = () => settingsAction(item.action, b);
+    row.appendChild(b);
+  } else if (item.type === "metrics") {
+    row.classList.add("stack");
+    const box = document.createElement("div");
+    box.className = "set-metrics";
+    box.textContent = "chargement…";
+    row.appendChild(box);
+    const paint = () => {
+      if (!box.isConnected) return;
+      const sec = box.closest(".set-section");
+      if (sec && sec.classList.contains("hidden")) return;
+      if (!window.alm || !window.alm.metrics) return;
+      window.alm.metrics().then((m) => {
+        if (!m || !box.isConnected) return;
+        box.textContent = "";
+        const head = document.createElement("div");
+        head.className = "set-metrics-head";
+        const tot = document.createElement("b");
+        tot.textContent = fmtMem(m.totalMemKB || 0);
+        const cp = document.createElement("span");
+        cp.textContent = "processeur " + Math.round(m.totalCpu || 0) + " %";
+        head.append(tot, cp);
+        box.appendChild(head);
+        (m.processes || []).slice().sort((a, b) => (b.memKB || 0) - (a.memKB || 0)).slice(0, 8).forEach((p) => {
+          const line = document.createElement("div");
+          line.className = "set-metric";
+          const nm = document.createElement("span");
+          nm.textContent = p.name || p.type;
+          const mem = document.createElement("b");
+          mem.textContent = fmtMem(p.memKB || 0);
+          line.append(nm, mem);
+          box.appendChild(line);
+        });
+      }).catch(() => {});
+    };
+    paint();
+    clearInterval(metricsTimer);
+    metricsTimer = setInterval(paint, 2000);
+  } else if (item.type === "extensions") {
+    row.classList.add("stack");
+    const box = document.createElement("div");
+    box.className = "set-ext-list";
+    box.textContent = "chargement…";
+    row.appendChild(box);
+    if (window.alm && window.alm.extensions) {
+      window.alm.extensions.list().then((list) => {
+        if (!box.isConnected) return;
+        box.textContent = "";
+        if (!list || !list.length) { box.textContent = "aucune extension installée."; return; }
+        list.forEach((ext) => {
+          const line = document.createElement("div");
+          line.className = "set-ext";
+          const nm = document.createElement("span");
+          nm.textContent = (ext.name || ext.id) + (ext.version ? " · v" + ext.version : "");
+          const del = document.createElement("button");
+          del.type = "button";
+          del.className = "panel-del";
+          del.textContent = "×";
+          del.title = "retirer l'extension";
+          del.setAttribute("aria-label", "retirer l'extension");
+          del.onclick = () => window.alm.extensions.remove(ext.id).then(() => renderPanel()).catch(() => {});
+          line.append(nm, del);
+          box.appendChild(line);
+        });
+      }).catch(() => { box.textContent = "extensions indisponibles."; });
+    }
+  }
+  return row;
+}
+
+function buildEngineManager() {
   const box = document.createElement("div");
-  box.className = "shield-box";
-  setTitle(box, "moteur de recherche");
+  box.className = "set-engine-mgr";
+  const head = document.createElement("div");
+  head.className = "set-title";
+  head.textContent = "moteurs installés";
+  box.appendChild(head);
 
   const current = currentEngine().id;
   allEngines().forEach((eng) => {
@@ -1079,18 +1428,20 @@ function renderSettings(list) {
     const kw = document.createElement("small");
     kw.textContent = eng.kw ? eng.kw + " + espace" : "";
     pick.append(dot, nm, kw);
-    pick.onclick = () => { store.set("alm-engine", eng.id); syncPlaceholder(); renderPanel(); };
+    pick.onclick = () => { store.set("alm-engine", eng.id); syncPlaceholder(); setSettingValue("engine", eng.id); renderPanel(); };
     row.appendChild(pick);
     if (eng.custom) {
       const del = document.createElement("button");
       del.className = "panel-del";
       del.textContent = "×";
-      del.title = "Supprimer ce moteur";
-      del.setAttribute("aria-label", "Supprimer ce moteur");
+      del.title = "supprimer ce moteur";
+      del.setAttribute("aria-label", "supprimer ce moteur");
       del.onclick = () => {
         store.set("alm-engines-custom", store.get("alm-engines-custom", []).filter((x) => x.id !== eng.id));
-        if (eng.id === current) store.set("alm-engine", "google");
+        const next = eng.id === current ? "google" : store.get("alm-engine", "google");
+        store.set("alm-engine", next);
         syncPlaceholder();
+        setSettingValue("engine", next);
         renderPanel();
       };
       row.appendChild(del);
@@ -1120,48 +1471,156 @@ function renderSettings(list) {
   };
   form.append(iName, iUrl, iKw, add, msg);
   box.appendChild(form);
+  return box;
+}
 
-  const gap = () => { const g = document.createElement("div"); g.className = "set-gap"; box.appendChild(g); };
-  gap();
-  renderChoice(box, "au démarrage", "alm-restore", [["retrouver mes onglets", true], ["page d’accueil", false]], true);
-  gap();
-  renderChoice(box, "carte « continuer » sur l’accueil", "alm-hide-continue", [["afficher", false], ["masquer", true]], false);
-  gap();
-  renderChoice(box, "mise en veille des onglets inactifs", "alm-sleep", [["5 min", 5], ["10 min", 10], ["30 min", 30], ["jamais", 0]], 5);
-
-  gap();
-  setTitle(box, "données");
+function buildUpdatesBlock() {
+  const box = document.createElement("div");
+  box.className = "set-update-block";
+  const title = document.createElement("div");
+  title.className = "set-title";
+  title.textContent = "mises à jour";
+  box.appendChild(title);
+  const info = document.createElement("p");
+  info.className = "set-desc";
+  info.textContent = "les mises à jour sont téléchargées et installées automatiquement, sans assistant ni demande d'administrateur. la version portable ne se met pas à jour toute seule.";
+  box.appendChild(info);
   const actions = document.createElement("div");
   actions.className = "set-actions";
-  const act = (label, fn) => {
+  const mk = (label, fn) => {
     const b = document.createElement("button");
     b.className = "btn ghost";
     b.textContent = label;
-    b.onclick = () => { fn(); b.textContent = "fait ✓"; setTimeout(() => { b.textContent = label; }, 1500); };
+    b.onclick = () => { fn(); b.textContent = "en cours…"; setTimeout(() => { if (b.isConnected) b.textContent = label; }, 2200); };
     actions.appendChild(b);
   };
-  act("effacer cookies et cache", () => window.alm && window.alm.clearData());
-  act("réinitialiser les autorisations des sites", () => window.alm && window.alm.resetPermissions());
-  // Mise à jour automatique : rechercher une mise à jour.
-  act("rechercher une mise à jour", () => window.alm && window.alm.checkUpdate());
-  // Mode développeur (UNIQUEMENT hors version distribuée) : publier une mise à jour + saisir les notes.
+  // Recherche manuelle : ouvre la fenêtre de contrôle ; l'installation attend le clic.
+  mk("rechercher une mise à jour", () => window.alm && window.alm.applyUpdate());
+  // Mode développeur uniquement (jamais dans la version distribuée).
   if (window.alm && window.alm.isDev) {
     window.alm.isDev().then((dev) => {
       if (!dev) return;
       const b = document.createElement("button");
-      b.className = "btn ghost"; b.textContent = "publier une mise à jour (dev)";
+      b.className = "btn ghost";
+      b.textContent = "publier une mise à jour (dev)";
       b.onclick = () => {
         const notes = window.prompt("notes de version :", "") || "";
         const bump = (window.prompt("patch / minor / major :", "patch") || "patch").toLowerCase();
         window.alm.devRelease(["patch", "minor", "major"].includes(bump) ? bump : "patch", notes);
-        b.textContent = "publication…"; setTimeout(() => { b.textContent = "publier une mise à jour (dev)"; }, 1500);
+        b.textContent = "publication…"; setTimeout(() => { if (b.isConnected) b.textContent = "publier une mise à jour (dev)"; }, 1800);
       };
       actions.appendChild(b);
     }).catch(() => {});
   }
   box.appendChild(actions);
+  return box;
+}
 
-  list.appendChild(box);
+function buildSettingsSection(sec) {
+  const el = document.createElement("section");
+  el.className = "set-section";
+  el.dataset.section = sec.id;
+  const h = document.createElement("h2");
+  h.textContent = sec.label;
+  el.appendChild(h);
+  if (sec.desc) {
+    const p = document.createElement("p");
+    p.className = "set-desc";
+    p.textContent = sec.desc;
+    el.appendChild(p);
+  }
+  (sec.items || []).forEach((item) => {
+    if (item.when) {
+      const parts = String(item.when).split("=");
+      if (String(appSettings[parts[0]]) !== parts[1]) return;
+    }
+    el.appendChild(makeSettingRow(item, sec.label));
+  });
+  if (sec.id === "search") el.appendChild(buildEngineManager());
+  if (sec.id === "advanced") el.appendChild(buildUpdatesBlock());
+  return el;
+}
+
+function renderSettings(list) {
+  clearInterval(metricsTimer);
+  const panel = $("panel");
+  panel.classList.add("settings-mode");
+  list.textContent = "";
+
+  const app = document.createElement("div");
+  app.className = "set-app";
+  const side = document.createElement("aside");
+  side.className = "set-side";
+  const search = document.createElement("input");
+  search.type = "search";
+  search.className = "set-search";
+  search.placeholder = "rechercher un réglage";
+  search.value = settingsQuery;
+  search.setAttribute("aria-label", "rechercher un réglage");
+  const nav = document.createElement("nav");
+  nav.className = "set-nav";
+  const main = document.createElement("div");
+  main.className = "set-main";
+  const sections = new Map();
+  SCHEMA.SECTIONS.forEach((sec) => {
+    const el = buildSettingsSection(sec);
+    sections.set(sec.id, el);
+    main.appendChild(el);
+  });
+
+  const activate = (id) => {
+    settingsSection = id;
+    settingsQuery = "";
+    search.value = "";
+    nav.querySelectorAll("button").forEach((b) => {
+      const on = b.dataset.section === id;
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-current", on ? "true" : "false");
+    });
+    main.querySelectorAll(".set-section").forEach((el) => {
+      const on = el.dataset.section === id;
+      el.classList.toggle("hidden", !on);
+      if (on) el.querySelectorAll(".set-row").forEach((r) => r.classList.remove("hidden"));
+    });
+    main.scrollTop = 0;
+  };
+
+  SCHEMA.SECTIONS.forEach((sec) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "set-nav-btn";
+    b.dataset.section = sec.id;
+    b.textContent = sec.label;
+    b.onclick = () => activate(sec.id);
+    nav.appendChild(b);
+  });
+
+  search.oninput = () => {
+    settingsQuery = search.value;
+    const needle = settingsQuery.trim().toLowerCase();
+    if (!needle) { activate(settingsSection); return; }
+    SCHEMA.SECTIONS.forEach((sec) => {
+      const el = sections.get(sec.id);
+      if (!el) return;
+      const secHit = sec.label.toLowerCase().includes(needle);
+      let found = 0;
+      el.querySelectorAll(".set-row").forEach((r) => {
+        const hit = secHit || (r.dataset.text || "").includes(needle);
+        r.classList.toggle("hidden", !hit);
+        if (hit) found++;
+      });
+      el.classList.toggle("hidden", found === 0);
+    });
+    nav.querySelectorAll("button").forEach((b) => b.classList.remove("on"));
+    main.scrollTop = 0;
+  };
+
+  side.append(search, nav);
+  app.append(side, main);
+  list.appendChild(app);
+
+  const wanted = SCHEMA.SECTIONS.some((s) => s.id === settingsSection) ? settingsSection : (SCHEMA.SECTIONS[0] && SCHEMA.SECTIONS[0].id);
+  if (wanted) activate(wanted);
 }
 
 /* ---------- Recherche universelle (barre d'adresse) ---------- */
@@ -1296,8 +1755,14 @@ $("permDeny").onclick = () => answerPerm(false);
 
 /* ---------- Raccourcis, zoom ---------- */
 
+const defaultZoomLevel = () => {
+  const pct = Math.max(20, Math.min(300, Number(setting("defaultZoom")) || 100));
+  return Math.round((Math.log(pct / 100) / Math.log(1.2)) * 100) / 100;
+};
+
 function applyZoom(tab) {
-  const level = store.get("alm-zoom", {})[hostOf(tab.url)] || 0; // le zoom est retenu par site
+  const saved = store.get("alm-zoom", {})[hostOf(tab.url)];
+  const level = typeof saved === "number" ? saved : defaultZoomLevel(); // le zoom est retenu par site
   tab.zoom = level;
   if (level) { try { tab.view.setZoomLevel(level); } catch {} }
 }
@@ -1386,7 +1851,7 @@ $("newTab").onclick = () => makeTab();
 $("back").onclick = () => runShortcut("back");
 $("forward").onclick = () => runShortcut("forward");
 $("reload").onclick = () => runShortcut("reload");
-$("home").onclick = () => navigate(HOME);
+$("home").onclick = () => navigate(homeTarget());
 $("bookmark").onclick = toggleBookmark;
 $("shieldBtn").onclick = () => openPanel("shield");
 $("bookmarksBtn").onclick = () => openPanel("bookmarks");
@@ -1395,6 +1860,7 @@ $("panelClose").onclick = closePanel;
 $("panelClear").onclick = clearPanel;
 $("downloadsBtn").onclick = () => openPanel("downloads");
 $("settingsBtn").onclick = () => openPanel("settings");
+$("menuBtn").onclick = () => openPanel("settings"); // 3 petits points -> Réglages
 $("privateTab").onclick = () => makeTab(HOME, true);
 // Sélecteur de moteur de recherche : [ Google ] [ Mon moteur ], changement instantané + persistant.
 $("providerToggle").addEventListener("click", (e) => {
@@ -1410,14 +1876,19 @@ document.querySelectorAll(".ib[title]").forEach((b) => b.setAttribute("aria-labe
 /* ---------- Thème ---------- */
 
 const prefersLight = () => matchMedia("(prefers-color-scheme: light)").matches;
-let light = store.get("alm-light-v2", null);
-if (light === null) light = localStorage.getItem("alm-light") === "1" || (localStorage.getItem("alm-light") === null && prefersLight());
+let light = appSettings.theme === "system" || !appSettings.theme ? prefersLight() : appSettings.theme === "light";
 function applyTheme() {
   document.body.classList.toggle("light", light);
   window.alm && window.alm.setTheme(light);
 }
-$("themeBtn").onclick = () => { light = !light; store.set("alm-light-v2", light); applyTheme(); };
+$("themeBtn").onclick = () => {
+  const next = light ? "dark" : "light";
+  appSettings.theme = next;
+  saveSettingsCache();
+  setSettingValue("theme", next); // applique + persiste côté processus principal
+};
 applyTheme();
+try { matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => { if (appSettings.theme === "system") applyUISettings(); }); } catch {}
 
 /* ---------- Liaison avec le processus principal ---------- */
 
@@ -1458,13 +1929,21 @@ if (window.alm) {
     if (panelKind === "shield") renderPanel();
   });
   window.alm.setAdblock(adblockOn);
-  // Mise à jour disponible : on l'affiche clairement (la fenêtre s'ouvre) + notification.
+  // Mise à jour : automatique et silencieuse. On ne montre un message que si l'utilisateur
+  // a lancé une recherche manuelle, ou quand une mise à jour est prête (toast discret).
   if (window.alm.onUpdateStatus) {
     window.alm.onUpdateStatus((d) => {
       if (!d) return;
-      if (d.state === "available") setStatus("mise à jour disponible" + (d.version ? " : " + d.version : "") + " — faire la mise à jour", 8000);
+      if (d.state === "downloaded" && d.auto) {
+        showUpdateToast("mise à jour prête, elle s'installera au prochain redémarrage");
+        return;
+      }
+      if (d.auto) return; // contrôle automatique : aucun bruit dans l'interface
+      if (d.state === "checking") setStatus("recherche de mise à jour…", 3000);
+      else if (d.state === "available") setStatus("mise à jour disponible" + (d.version ? " : " + d.version : "") + " — téléchargement…", 8000);
+      else if (d.state === "none") setStatus("déjà à jour" + (d.current ? " (" + d.current + ")" : ""), 4000);
       else if (d.state === "downloaded") setStatus("mise à jour prête — redémarrer et installer", 8000);
-      else if (d.state === "error") setStatus("mise à jour indisponible", 5000);
+      else if (d.state === "error") setStatus("mise à jour impossible : " + String(d.message || "erreur inconnue").slice(0, 140), 9000);
     });
   }
 }
@@ -1472,5 +1951,23 @@ if (window.alm) {
 syncPlaceholder();
 syncProviderToggle();
 updateDlBadge();
-if (!restoreSession()) makeTab();
+applyUISettings();
+if (!restoreSession()) makeTab(setting("startup") === "home" ? homeTarget() : HOME);
 if (window.alm) window.alm.ready(); // liens passés en ligne de commande / par une 2e instance
+
+/* Réglages : le processus principal est la source de vérité (settings.json). */
+if (window.alm && window.alm.getSettings) {
+  window.alm.getSettings().then((s) => {
+    if (!s || typeof s !== "object") return;
+    appSettings = Object.assign({}, SCHEMA.DEFAULTS, s);
+    saveSettingsCache();
+    applyUISettings();
+    adblockOn = appSettings.blockAds !== false;
+    if (panelKind === "shield" || panelKind === "settings") renderPanel();
+  }).catch(() => {});
+}
+
+// Effacement de l'historique à la fermeture (réglage confidentialité) — favoris et réglages conservés.
+addEventListener("pagehide", () => {
+  if (setting("clearOnExit")) store.setNow("alm-history", []);
+});

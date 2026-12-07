@@ -14,14 +14,22 @@ function apply(data) {
       $("uUpdate").classList.remove("hidden");
       $("uInstall").classList.add("hidden");
       $("uBar").classList.add("hidden");
+      $("uLater").textContent = "plus tard";
       msg.textContent = "";
       break;
     case "checking":
+      $("uUpdate").classList.add("hidden");
+      $("uInstall").classList.add("hidden");
+      $("uBar").classList.add("hidden");
       msg.textContent = "recherche…";
       break;
     case "none":
       $("uTitle").textContent = "à jour";
       $("uText").textContent = "tu as déjà la dernière version.";
+      $("uUpdate").classList.add("hidden");
+      $("uInstall").classList.add("hidden");
+      $("uBar").classList.add("hidden");
+      $("uLater").textContent = "fermer";
       msg.textContent = "";
       break;
     case "downloading": {
@@ -39,12 +47,16 @@ function apply(data) {
       $("uText").textContent = "redémarre pour installer la version " + (data.version || "") + ".";
       $("uInstall").classList.remove("hidden");
       $("uUpdate").classList.add("hidden");
+      $("uLater").textContent = "plus tard";
       msg.textContent = "";
       break;
     case "error":
       // hors ligne / téléchargement interrompu : message clair, l'app n'est pas bloquée
-      msg.textContent = "mise à jour indisponible : " + (data.message || "erreur");
+      msg.textContent = "mise à jour impossible : " + (data.message || "erreur");
       $("uUpdate").classList.remove("hidden");
+      $("uInstall").classList.add("hidden");
+      $("uBar").classList.add("hidden");
+      $("uLater").textContent = "fermer";
       break;
   }
 }

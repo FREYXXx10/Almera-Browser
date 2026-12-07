@@ -1,0 +1,55 @@
+name: release
+
+# Publie automatiquement l'installeur Windows quand un tag de version est poussé.
+#   git tag v2.1.10
+#   git push origin v2.1.10
+# La version de package.json est alignée sur le tag avant la compilation.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: récupérer le dépôt
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: dépendances
+        run: npm ci
+
+      - name: version = tag
+        shell: pwsh
+        run: npm version $env:GITHUB_REF_NAME --no-git-tag-version --allow-same-version
+
+      - name: compiler et publier
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/release.js same
+
+      - name: journal en cas d'échec
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: publish-log
+          path: dist/publish.log
+          if-no-files-found: ignore
